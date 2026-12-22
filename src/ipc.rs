@@ -70,6 +70,79 @@ pub struct ActiveInfo {
     pub standby_purges: u32,
     pub timer_resolution: bool,
     pub protected_target: bool,
+    /// Background apps kept on the background cores.
+    #[serde(default)]
+    pub steered: u32,
+    /// Background apps Avix is leaving alone because they're idle.
+    #[serde(default)]
+    pub idle: u32,
+    /// The power plan was relaxed because the CPU was being speed-limited (heat).
+    #[serde(default)]
+    pub plan_relaxed: bool,
+    #[serde(default)]
+    pub session: Option<SessionInfo>,
+}
+
+/// Live evidence for the boost in progress.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SessionInfo {
+    /// Frame times are being measured.
+    pub frames_on: bool,
+    /// Why not, when they aren't.
+    pub frames_note: String,
+    /// FPS over the last engine tick (0 = no frames seen, e.g. the game isn't in focus).
+    pub fps: f32,
+    pub avg_fps: f32,
+    pub low1_fps: f32,
+    pub hitches: u32,
+    pub measured_secs: u64,
+    /// (what the hitches coincided with, how many), most common first.
+    pub causes: Vec<(String, u32)>,
+    /// Share of the busiest core's time spent in drivers, latest tick.
+    pub driver_percent: f32,
+    /// Lowest CPU speed cap, percent of full speed.
+    pub speed_limit: Option<u32>,
+    /// Longest a normal-priority thread had to wait for the CPU this session, ms.
+    pub worst_late_ms: u32,
+    /// Hard page faults the game took this session.
+    pub game_faults: u64,
+    /// "4 of 16" when background apps are steered, else empty.
+    pub background_cores: String,
+}
+
+/// A finished session, kept in sessions.json.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct SessionRecord {
+    pub game: String,
+    pub profile: String,
+    /// "YYYY-MM-DD HH:MM:SS", local time, when the session ended.
+    pub when: String,
+    pub minutes: u32,
+    pub measured_secs: u64,
+    pub avg_fps: f32,
+    pub low1_fps: f32,
+    pub hitches: u32,
+    pub worst_ms: f32,
+    pub causes: Vec<(String, u32)>,
+    /// False for a session played while Avix was paused: measured, nothing changed. These are
+    /// what boosted sessions get compared against.
+    #[serde(default = "yes")]
+    pub boosted: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A game being measured while Avix is paused (nothing is changed).
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ObservedInfo {
+    pub target: String,
+    pub since_secs: u64,
+    pub session: SessionInfo,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -92,6 +165,11 @@ pub struct Status {
     pub events: Vec<Event>,
     #[serde(default)]
     pub update: UpdateStatus,
+    /// Finished sessions, newest last.
+    #[serde(default)]
+    pub history: Vec<SessionRecord>,
+    #[serde(default)]
+    pub observing: Option<ObservedInfo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -99,6 +177,17 @@ pub struct UpdateInfo {
     pub version: String,
     /// GitHub release page
     pub url: String,
+}
+
+/// Where a one-click update stands.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub enum InstallState {
+    #[default]
+    Idle,
+    Downloading,
+    /// Downloaded and verified; installs as soon as no boost is running.
+    Ready,
+    Failed(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -109,6 +198,7 @@ pub struct UpdateStatus {
     pub checked_secs_ago: Option<u64>,
     pub checking: bool,
     pub error: Option<String>,
+    pub install: InstallState,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +211,8 @@ pub enum Request {
     OpenUi,
     Shutdown,
     CheckUpdate,
+    /// Download the available version, verify it, replace Avix.exe and restart.
+    InstallUpdate,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

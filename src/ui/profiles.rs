@@ -15,6 +15,8 @@ pub struct State {
     new_service: String,
     new_close: String,
     ifeo: HashMap<String, Option<u32>>,
+    /// What "background cores" means on this PC (worked out once).
+    cores_hint: Option<String>,
 }
 
 /// Chip list + add box + optional suggestions. Edits in place.
@@ -179,7 +181,7 @@ fn list_column(app: &mut App, ui: &mut Ui) {
             icon_label(ui, icon::INFO, 15.0, muted());
             ui.label(strong("How a boost works"));
         });
-        ui.add(egui::Label::new(small("Avix switches to a tuned power plan, raises your app, throttles everything else in your session (EcoQoS + lower CPU/IO/memory priority), pauses update services and keeps all of it applied to newly started apps. When the app exits, everything is restored exactly.")).wrap());
+        ui.add(egui::Label::new(small("Avix switches to a tuned power plan, raises your app, keeps background apps on a few cores, throttles the ones that get busy (EcoQoS + lower CPU, disk and memory priority) and pauses update services. Idle apps and anything that handles your keyboard, mouse or voice are left alone. When the app exits, everything is restored exactly.")).wrap());
     });
 }
 
@@ -254,7 +256,7 @@ fn editor(app: &mut App, ui: &mut Ui, running: &[(String, String)], delete: &mut
                     };
                     ui.add_enabled_ui(elevated, |ui| {
                         combo(("ifeo", i)).selected_text(small(label)).width(220.0).show_ui(ui, |ui| {
-                            for (v, l) in [(None, "Default (Windows decides)"), (Some(6u32), "Above normal"), (Some(3u32), "High")] {
+                            for (v, l) in [(None, "Default (Windows decides)"), (Some(6u32), "Above normal"), (Some(3u32), "High (can starve other apps)")] {
                                 if ui.selectable_label(cur == v, l).clicked() {
                                     match tweaks::set_launch_priority(tr, v) {
                                         Ok(()) => {
@@ -308,7 +310,7 @@ fn editor(app: &mut App, ui: &mut Ui, running: &[(String, String)], delete: &mut
             });
         });
         ui.add_space(10.0);
-        split_row(ui, "prio", 250.0, |ui| row_label(ui, "App priority", "CPU priority for the app that triggered the boost."), |ui| {
+        split_row(ui, "prio", 250.0, |ui| row_label(ui, "App priority", "CPU priority for the app that triggered the boost. High can starve the apps that handle hotkeys, voice chat and peripherals; Avix steps it down if that starts to happen."), |ui| {
             combo("prio").selected_text(p.priority.label()).width(240.0).show_ui(ui, |ui| {
                 for v in TargetPriority::ALL {
                     ui.selectable_value(&mut p.priority, v, v.label());
@@ -326,11 +328,21 @@ fn editor(app: &mut App, ui: &mut Ui, running: &[(String, String)], delete: &mut
         ui.add_space(12.0);
         divider(ui);
         ui.add_space(12.0);
-        toggle_row(ui, &mut p.throttle_background, "Throttle background apps", "Lower CPU & memory priority for everything else in your session (the window you're looking at is always exempt).");
-        toggle_row(ui, &mut p.efficiency_mode, "Efficiency mode (EcoQoS) for throttled apps", "Same as Task Manager's Efficiency mode — keeps background work off your game's cores and clocks.");
-        toggle_row(ui, &mut p.lower_io_priority, "Low disk priority for throttled apps", "Background downloads, sync and indexing yield disk access to your game (less asset-streaming stutter).");
-        toggle_row(ui, &mut p.standby_cleaner, "Standby memory cleaner", "Empties the standby list when free RAM runs low — fixes stutter on RAM-tight systems (like ISLC).");
-        toggle_row(ui, &mut p.trim_memory, "Free memory from background apps when RAM is low", "At 80% RAM use or less than 1.5 GB free, throttled apps hand their memory back (at most once a minute). A big help on 8 GB PCs.");
+        let cores_hint = st.cores_hint.get_or_insert_with(|| {
+            use crate::sys::cpuset;
+            match cpuset::background_set(&cpuset::cpus()) {
+                Some(b) if b.efficiency_cores => format!("On this PC: the {} efficiency cores. The performance cores stay clear for your app. Nothing is ever blocked from running.", b.logical),
+                Some(b) => format!("On this PC: {} of {} logical processors. The rest stay clear for your app. Nothing is ever blocked from running.", b.logical, b.total),
+                None => "This PC's CPU has too few cores to set any aside, so this does nothing here.".to_string(),
+            }
+        });
+        toggle_row(ui, &mut p.steer_background, "Keep background apps on the background cores", cores_hint);
+        toggle_row(ui, &mut p.throttle_background, "Throttle busy background apps", "Apps that use the CPU or disk while this profile is active get lower CPU and memory priority (the window you're looking at is always exempt).");
+        toggle_row(ui, &mut p.throttle_idle, "Also throttle idle background apps", "Off is right for almost everyone. Idle apps gain nothing from it, and slowing the ones that answer hotkeys or peripherals can make your keyboard lag.");
+        toggle_row(ui, &mut p.efficiency_mode, "Efficiency mode (EcoQoS) for throttled apps", "Same as Task Manager's Efficiency mode — keeps their work on slower clocks and, on CPUs that have them, efficiency cores.");
+        toggle_row(ui, &mut p.lower_io_priority, "Low disk priority for throttled apps", "Background downloads, sync and indexing yield disk access to your app (less asset-streaming stutter).");
+        toggle_row(ui, &mut p.trim_memory, "Free memory from idle background apps when RAM is nearly full", "Under 7% (or 1 GB) available, the biggest idle background apps hand their memory back, at most every 2 minutes. Helps most on 8 GB PCs.");
+        toggle_row(ui, &mut p.standby_cleaner, "Standby memory cleaner", "Empties Windows' file cache when free memory runs low (like ISLC). It rarely helps on Windows 10 and 11, and games then re-read files from disk — leave it off unless you know your PC needs it.");
         toggle_row(ui, &mut p.timer_resolution, "0.5 ms timer resolution", "Requests the finest system timer. On Windows 11 it only reaches games with the 'global timer requests' tweak.");
     });
     ui.add_space(14.0);

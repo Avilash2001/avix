@@ -2,6 +2,7 @@
 //! applied to newly started apps, and restores everything exactly afterwards.
 
 pub mod journal;
+mod session;
 mod tray;
 
 use crate::config::{self, Config, PowerPlan, Profile, TargetPriority};
@@ -11,7 +12,9 @@ use crate::logging::log;
 use crate::sys::process::{self, ProcHandle, ProcInfo, Snapshotter, SystemCpu};
 use crate::sys::games::{self, KnownGame, LibraryRoot};
 use crate::sys::gpu::{GpuMonitor, GpuSample};
+use crate::sys::cpuset::{self, BackgroundSet};
 use crate::sys::{self, memory, ntdll, power, services, window};
+use session::{Alert, Session};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicUsize;
@@ -23,9 +26,26 @@ use windows_sys::core::GUID;
 pub const UI_TITLE: &str = "Avix Optimizer";
 
 const BUSY_GRACE: Duration = Duration::from_secs(45);
-const PURGE_COOLDOWN: Duration = Duration::from_secs(60);
+/// The standby list is emptied at most this often. Every purge throws away cached game files,
+/// so a short interval causes the stutter it is meant to cure.
+const PURGE_COOLDOWN: Duration = Duration::from_secs(300);
 /// Background apps' memory is freed at most this often (only while RAM is short).
-const TRIM_COOLDOWN: Duration = Duration::from_secs(60);
+const TRIM_COOLDOWN: Duration = Duration::from_secs(120);
+/// The same app isn't trimmed again for this long: it pages back in what it really uses.
+const TRIM_AGAIN: Duration = Duration::from_secs(600);
+/// Apps smaller than this aren't worth trimming (and small helpers are often the ones that
+/// answer hotkeys).
+const TRIM_MIN_WORKING_SET: u64 = 128 * 1024 * 1024;
+/// At most this many apps are trimmed in one pass, biggest first.
+const TRIM_MAX_APPS: usize = 8;
+/// A background app counts as busy from this much CPU: averaged over a few ticks, or in one
+/// tick (percent of one core), or this much disk / network traffic (MB per second).
+const BUSY_CPU_AVERAGE: f32 = 2.0;
+const BUSY_CPU_NOW: f32 = 10.0;
+const BUSY_IO_MB_S: f32 = 2.0;
+/// A throttled app that has been quiet this long gets its normal priority back (it stays on the
+/// background cores). One busy moment shouldn't cost an app the whole session.
+const RELEASE_AFTER: Duration = Duration::from_secs(30);
 /// How often Windows' game list and the store libraries are re-read (new installs, first launches).
 const KNOWN_GAMES_REFRESH: Duration = Duration::from_secs(30);
 /// 3D-engine use (% of the GPU) that marks the app you're using as a game...
@@ -91,6 +111,7 @@ pub enum Command {
     OpenUi,
     Shutdown,
     CheckUpdate,
+    InstallUpdate,
 }
 
 #[derive(Default)]
@@ -106,6 +127,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub fn run(guard: SingleInstance, open_ui: bool, paused: bool) {
     journal::restore_from_disk();
+    crate::update::cleanup();
+    // a trace session left by a crashed engine would run, unread, until the next reboot
+    sys::etw::stop_by_name(&sys::etw::session_name());
     let shared = Arc::new(Shared::default());
     let mut engine = Engine::new(shared.clone());
     if paused {
@@ -129,6 +153,7 @@ fn handle_request(shared: &Shared, req: Request) -> Response {
         Request::OpenUi => Command::OpenUi,
         Request::Shutdown => Command::Shutdown,
         Request::CheckUpdate => Command::CheckUpdate,
+        Request::InstallUpdate => Command::InstallUpdate,
     };
     lock(&shared.commands).push(cmd);
     tray::wake(shared);
@@ -160,6 +185,15 @@ pub struct Touched {
     pub throttle: Option<(u32, u32)>,
     pub mem_priority: Option<u32>,
     pub io_priority: Option<u32>,
+    /// Avix put it on the background cores (it had no CPU sets of its own before).
+    #[serde(default)]
+    pub steered: bool,
+    /// Throttling was refused once (access denied): don't try again every tick.
+    #[serde(skip)]
+    pub no_throttle: bool,
+    /// Since when a throttled app has been quiet.
+    #[serde(skip)]
+    pub quiet_since: Option<Instant>,
 }
 
 impl Touched {
@@ -173,11 +207,37 @@ impl Touched {
             throttle: None,
             mem_priority: None,
             io_priority: None,
+            steered: false,
+            no_throttle: false,
+            quiet_since: None,
         }
     }
 
+    /// Give a throttled app its original priorities back, keeping it on the background cores.
+    fn unthrottle(&mut self) -> bool {
+        let Some(h) = ProcHandle::open_rw(self.pid).filter(|h| h.create_time() == Some(self.create_time)) else { return false };
+        if let Some(p) = self.priority.take() {
+            h.set_priority_class(p);
+        }
+        if let Some((c, s)) = self.throttle.take() {
+            h.set_power_throttling(c, s);
+        }
+        if let Some(m) = self.mem_priority.take() {
+            h.set_memory_priority(m);
+        }
+        if let Some(io) = self.io_priority.take() {
+            h.set_io_priority(io);
+        }
+        true
+    }
+
+    /// Priority, EcoQoS, memory or I/O priority was lowered (not only steered).
+    fn throttled(&self) -> bool {
+        self.priority.is_some() || self.throttle.is_some() || self.mem_priority.is_some() || self.io_priority.is_some()
+    }
+
     fn is_empty(&self) -> bool {
-        self.priority.is_none() && self.throttle.is_none() && self.mem_priority.is_none() && self.io_priority.is_none()
+        !self.throttled() && !self.steered
     }
 
     /// Restore original settings. Skips silently if the PID now belongs to another process.
@@ -198,6 +258,9 @@ impl Touched {
         if let Some(io) = self.io_priority {
             h.set_io_priority(io);
         }
+        if self.steered {
+            h.set_default_cpu_sets(&[]);
+        }
         true
     }
 }
@@ -217,9 +280,8 @@ fn journal_of(a: &Active) -> journal::Journal {
     }
 }
 
-fn throttle_process(p: &ProcInfo, profile: &Profile) -> Option<Touched> {
-    let h = ProcHandle::open_rw(p.pid)?;
-    let mut t = Touched::new(p.pid, h.create_time()?, &p.name, Role::Background);
+/// Lower a background app's CPU priority, QoS, memory and I/O priority, recording the originals.
+fn throttle(h: &ProcHandle, t: &mut Touched, profile: &Profile) {
     if let Some(c) = h.priority_class() {
         if (c == process::PRIO_NORMAL || c == process::PRIO_ABOVE_NORMAL) && h.set_priority_class(process::PRIO_BELOW_NORMAL) {
             t.priority = Some(c);
@@ -243,7 +305,74 @@ fn throttle_process(p: &ProcInfo, profile: &Profile) -> Option<Touched> {
             }
         }
     }
+}
+
+/// Hold a background app back: keep it on the background cores (`steer`), and throttle it when
+/// asked. An app that already has CPU sets of its own keeps them.
+fn hold_back(p: &ProcInfo, profile: &Profile, steer: Option<&[u32]>, throttle_it: bool) -> Option<Touched> {
+    let h = ProcHandle::open_rw(p.pid)?;
+    let mut t = Touched::new(p.pid, h.create_time()?, &p.name, Role::Background);
+    if let Some(ids) = steer {
+        if h.default_cpu_sets().is_some_and(|cur| cur.is_empty()) && h.set_default_cpu_sets(ids) {
+            t.steered = true;
+        }
+    }
+    if throttle_it {
+        throttle(&h, &mut t, profile);
+    }
     (!t.is_empty()).then_some(t)
+}
+
+/// Throttle an app that was only steered so far (it became busy).
+fn throttle_more(t: &mut Touched, profile: &Profile) -> bool {
+    let ok = ProcHandle::open_rw(t.pid).filter(|h| h.create_time() == Some(t.create_time)).is_some_and(|h| {
+        throttle(&h, t, profile);
+        t.throttled()
+    });
+    t.no_throttle = !ok;
+    ok
+}
+
+/// CPU and I/O use of one process, from successive snapshots.
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    create: i64,
+    cpu_time: u64,
+    io_bytes: u64,
+    hard_faults: u32,
+    /// Percent of one core over the last tick.
+    cpu: f32,
+    /// The same, smoothed over a few ticks.
+    cpu_avg: f32,
+    io_mb_s: f32,
+}
+
+impl Usage {
+    /// Using enough CPU or disk to compete with a game.
+    fn busy(&self) -> bool {
+        self.cpu_avg >= BUSY_CPU_AVERAGE || self.cpu >= BUSY_CPU_NOW || self.io_mb_s >= BUSY_IO_MB_S
+    }
+
+    /// Clearly idle (well under the busy thresholds, so apps don't flip back and forth).
+    fn quiet(&self) -> bool {
+        self.cpu_avg < BUSY_CPU_AVERAGE / 2.0 && self.cpu < BUSY_CPU_NOW / 2.0 && self.io_mb_s < BUSY_IO_MB_S / 4.0
+    }
+
+    fn next(prev: Option<&Usage>, p: &ProcInfo, secs: f64) -> Usage {
+        let mut u = Usage { create: p.create_time, cpu_time: p.cpu_time, io_bytes: p.io_bytes, hard_faults: p.hard_faults, ..Default::default() };
+        if let Some(prev) = prev.filter(|x| x.create == p.create_time && secs > 0.0) {
+            u.cpu = (p.cpu_time.saturating_sub(prev.cpu_time) as f64 / 1e7 / secs * 100.0) as f32;
+            u.io_mb_s = (p.io_bytes.saturating_sub(prev.io_bytes) as f64 / 1048576.0 / secs) as f32;
+            u.cpu_avg = prev.cpu_avg + (u.cpu - prev.cpu_avg) * 0.3;
+        }
+        u
+    }
+}
+
+/// RAM is genuinely short: under 7 % available, or under 1 GB on small PCs. (Windows keeps
+/// "available" high on purpose, so 80 % "in use" is normal and not a reason to act.)
+fn memory_is_short(m: &memory::MemStatus) -> bool {
+    m.total > 0 && m.avail < (m.total / 100 * 7).max(1024 * 1024 * 1024).min(m.total / 2)
 }
 
 /// Make a process snappy: given priority class + never EcoQoS (and honour its timer requests).
@@ -294,12 +423,29 @@ struct Active {
     prev_plan_name: String,
     touched: HashMap<u32, Touched>,
     skip: HashSet<u32>,
+    /// Background apps that may be held back but are idle so far: left alone and watched.
+    watch: HashSet<u32>,
+    /// When each app's memory was last trimmed.
+    trimmed: HashMap<u32, Instant>,
+    session: Session,
+    /// The Avix plan was relaxed (idle cores may slow down) because the CPU was speed-limited.
+    plan_relaxed: bool,
     fg_exempt: Option<u32>,
     stopped_services: Vec<String>,
     timer_set: bool,
     purges: u32,
     closed: u32,
     journal_dirty: bool,
+}
+
+/// A game being measured while Avix is paused. Nothing about it or the PC is changed.
+struct Observed {
+    pid: u32,
+    create: i64,
+    name: String,
+    profile: String,
+    since: Instant,
+    session: Session,
 }
 
 pub struct Engine {
@@ -353,6 +499,16 @@ pub struct Engine {
     update_pending: Option<ipc::UpdateInfo>,
     tick_n: u64,
     shut_down: bool,
+    /// An update was installed: leave the message loop so the new Avix can take over.
+    exit: bool,
+    /// Per-process CPU / disk use between ticks: decides which background apps are busy.
+    usage: HashMap<u32, Usage>,
+    usage_at: Option<Instant>,
+    /// The logical processors background apps are steered to (None = this CPU is too small).
+    background_cores: Option<BackgroundSet>,
+    /// Finished sessions, newest last (sessions.json).
+    history: Vec<ipc::SessionRecord>,
+    observed: Option<Observed>,
 }
 
 impl Engine {
@@ -414,8 +570,17 @@ impl Engine {
             last_trim: None,
             update_force: false,
             update_pending: None,
+            exit: false,
+            usage: HashMap::new(),
+            usage_at: None,
+            background_cores: cpuset::background_set(&cpuset::cpus()),
+            history: session::load_history(),
+            observed: None,
         };
         e.sys_cpu.sample();
+        for note in std::mem::take(&mut e.cfg.migration_notes) {
+            e.event(EventKind::Info, note);
+        }
         if elevated {
             e.event(EventKind::Info, "Engine started — watching for games & heavy apps".into());
         } else {
@@ -456,6 +621,7 @@ impl Engine {
         self.tick_n += 1;
         self.last_tick = Some(Instant::now());
         self.procs = self.snap.take();
+        self.update_usage();
         self.windows = window::app_windows();
         self.update_foreground();
         self.update_trigger_cpu();
@@ -490,8 +656,83 @@ impl Engine {
         if self.active.is_some() {
             self.maintain();
         }
+        self.observe();
         self.update_tick();
         self.publish();
+    }
+
+    /// While Avix is paused, the game that would have been boosted is still measured (frame
+    /// rate, hitches, system signals) and nothing is changed. Those sessions are the baseline
+    /// boosted sessions get compared with.
+    fn observe(&mut self) {
+        let want = if self.mode == Mode::Off && self.cfg.frame_stats && self.active.is_none() {
+            self.auto_desired().filter(|d| d.pid != 0)
+        } else {
+            None
+        };
+        let same = matches!((&self.observed, &want), (Some(o), Some(d)) if o.pid == d.pid && o.create == d.create);
+        if !same {
+            if let Some(o) = self.observed.take() {
+                if let Some(r) = o.session.record(&o.name, &o.profile, o.since.elapsed().as_secs() / 60, false) {
+                    self.event(EventKind::Info, format!("{} session (Avix paused, measured only): {}", r.game, session::describe(&r)));
+                    self.history.push(r);
+                    session::save_history(&mut self.history);
+                }
+            }
+            if let Some(d) = want {
+                self.observed = Some(Observed {
+                    pid: d.pid,
+                    create: d.create,
+                    name: d.name,
+                    profile: d.profile.name,
+                    since: Instant::now(),
+                    session: Session::start(true, self.elevated),
+                });
+            }
+        }
+        let seen = self.observed.as_ref().map(|o| (self.in_focus(o.pid), self.top_background(o.pid)));
+        if let (Some(o), Some((in_focus, top))) = (self.observed.as_mut(), seen) {
+            let hard_faults = self.usage.get(&o.pid).map(|u| u.hard_faults);
+            // alerts are for the guards, which don't act while paused
+            let _ = o.session.tick(o.pid, in_focus, hard_faults, top);
+        }
+    }
+
+    /// Per-process CPU and disk use since the last look (at most twice a second, so a burst of
+    /// foreground-change ticks doesn't turn into noisy readings).
+    fn update_usage(&mut self) {
+        let now = Instant::now();
+        let secs = self.usage_at.map(|t| now.duration_since(t).as_secs_f64());
+        if secs.is_some_and(|s| s < 0.5) {
+            return;
+        }
+        let secs = secs.unwrap_or(0.0);
+        let mut next = HashMap::with_capacity(self.procs.len());
+        for p in &self.procs {
+            next.insert(p.pid, Usage::next(self.usage.get(&p.pid), p, secs));
+        }
+        self.usage = next;
+        self.usage_at = Some(now);
+    }
+
+    /// Is this app the one the user is looking at? Its frames are only counted then (games slow
+    /// themselves down in the background). Store / Game Pass games have their window owned by
+    /// Windows' frame host, and some games by a child process, so those count as in focus too.
+    fn in_focus(&self, pid: u32) -> bool {
+        pid != 0
+            && (self.fg_pid == pid
+                || self.fg_name.eq_ignore_ascii_case("applicationframehost.exe")
+                || self.proc_by_pid(self.fg_pid).is_some_and(|p| p.ppid == pid))
+    }
+
+    /// The busiest app other than the boosted one: (name, percent of one core).
+    fn top_background(&self, target: u32) -> Option<(String, f32)> {
+        self.procs
+            .iter()
+            .filter(|p| p.pid != 0 && p.pid != target && p.pid != self.own_pid)
+            .filter_map(|p| self.usage.get(&p.pid).map(|u| (p, u.cpu)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(p, cpu)| (p.name.clone(), cpu))
     }
 
     /// Daily update check; a new version is announced once, and never in the middle of a game.
@@ -505,11 +746,15 @@ impl Engine {
             );
             self.update_pending = Some(info);
         }
+        if self.active.is_none() && self.updater.has_staged() {
+            self.apply_update();
+            return;
+        }
         if self.active.is_none() {
             if let Some(info) = self.update_pending.take() {
                 // test instances (debug AVIX_INSTANCE) stay quiet
                 if ipc::instance_suffix().is_empty() {
-                    self.balloon = Some((format!("Avix {} is available", info.version), "Click here to open the download page".into()));
+                    self.balloon = Some((format!("Avix {} is available", info.version), "Click here to open Avix and update".into()));
                 }
             }
         }
@@ -517,6 +762,55 @@ impl Engine {
 
     pub fn update_available(&self) -> Option<ipc::UpdateInfo> {
         self.updater.available()
+    }
+
+    /// The user asked for the update: download and verify it in the background. It is swapped in
+    /// by `apply_update` once it's ready and no boost is running.
+    pub fn install_update(&mut self) {
+        if let Some(u) = self.updater.available() {
+            self.event(EventKind::Info, format!("Downloading Avix {}…", u.version));
+            self.updater.start_install();
+            self.publish();
+        }
+    }
+
+    /// Replace Avix.exe with the verified download and start it. Everything a boost changed is
+    /// restored first; the new engine takes over as soon as this one exits.
+    fn apply_update(&mut self) {
+        let Some(new) = self.updater.take_staged() else { return };
+        let exe = match crate::update::swap_in(&new) {
+            Ok(exe) => exe,
+            Err(e) => {
+                let _ = std::fs::remove_file(&new);
+                self.event(EventKind::Warn, format!("Update not installed: {e}"));
+                self.updater.install_failed(e);
+                return;
+            }
+        };
+        let ui_open = self.ui_child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        self.event(EventKind::Info, "Update installed — restarting Avix".into());
+        self.shutdown();
+        if !(cfg!(debug_assertions) && std::env::var_os("AVIX_UPDATE_NO_RESTART").is_some()) {
+            let mut cmd = std::process::Command::new(exe);
+            // the new engine waits for this one to exit before it takes over
+            cmd.arg("--wait-pid").arg(self.own_pid.to_string());
+            if !ui_open {
+                cmd.arg("--tray");
+            }
+            if !self.elevated {
+                // limited mode was the user's choice: don't greet them with a UAC prompt
+                cmd.arg("--no-elevate");
+            }
+            if let Err(e) = cmd.spawn() {
+                log(&format!("Couldn't start the updated Avix: {e}"));
+            }
+        }
+        self.exit = true;
+    }
+
+    /// Set after an update was installed: the message loop should end.
+    pub fn wants_exit(&self) -> bool {
+        self.exit
     }
 
     /// Foreground changed (WinEvent hook) - react quickly, but not more than 4x/second.
@@ -601,6 +895,7 @@ impl Engine {
             && p.session == self.own_session
             && !games::is_not_game(&p.name_lc)
             && !config::contains(&self.cfg.never_touch, &p.name_lc)
+            && !config::is_input_path(&p.name_lc)
             && !config::contains(&self.cfg.fullscreen_ignore, &p.name_lc)
             // apps named in a profile follow that profile's rules (e.g. AI apps boost only while busy)
             && !self.cfg.profiles.iter().any(|pr| config::contains(&pr.triggers, &p.name_lc))
@@ -937,6 +1232,10 @@ impl Engine {
             prev_plan_name: String::new(),
             touched: HashMap::new(),
             skip: HashSet::new(),
+            watch: HashSet::new(),
+            trimmed: HashMap::new(),
+            session: Session::start(self.cfg.frame_stats, self.elevated),
+            plan_relaxed: false,
             fg_exempt: None,
             stopped_services: Vec::new(),
             timer_set: false,
@@ -1145,19 +1444,65 @@ impl Engine {
             }
         }
 
+        a.watch.retain(|pid| alive.contains(pid));
+        a.trimmed.retain(|pid, _| alive.contains(pid));
+
         let cfg = &self.cfg;
+        let steer: Option<&[u32]> =
+            if a.profile.steer_background { self.background_cores.as_ref().map(|b| b.ids.as_slice()) } else { None };
         let mut to_close = Vec::new();
+        // apps released from throttling that aren't steered either: back to being watched
+        let mut released: Vec<u32> = Vec::new();
         for p in &self.procs {
-            if p.pid <= 4
-                || p.pid == self.own_pid
-                || p.pid == a.target_pid
-                || a.touched.contains_key(&p.pid)
-                || a.skip.contains(&p.pid)
-            {
+            if p.pid <= 4 || p.pid == self.own_pid || p.pid == a.target_pid || a.skip.contains(&p.pid) {
                 continue;
             }
             let lc = &p.name_lc;
-            if config::contains(&cfg.never_touch, lc) || config::contains(&cfg.anticheat_protected, lc) {
+            // Busy = using enough CPU or disk to get in the game's way. Idle apps are only
+            // steered (which costs them nothing) unless the profile says to throttle them too.
+            let busy = a.profile.throttle_idle
+                || config::contains(&cfg.background_hogs, lc)
+                || self.usage.get(&p.pid).is_some_and(|u| u.busy());
+            if let Some(t) = a.touched.get_mut(&p.pid) {
+                if t.role != Role::Background || !a.profile.throttle_background {
+                    continue;
+                }
+                if busy {
+                    t.quiet_since = None;
+                    if !t.throttled() && !t.no_throttle && throttle_more(t, &a.profile) {
+                        a.journal_dirty = true;
+                    }
+                } else if t.throttled() {
+                    if !self.usage.get(&p.pid).is_some_and(|u| u.quiet()) {
+                        t.quiet_since = None;
+                    } else if t.quiet_since.get_or_insert_with(Instant::now).elapsed() >= RELEASE_AFTER {
+                        t.quiet_since = None;
+                        if t.unthrottle() {
+                            a.journal_dirty = true;
+                            if t.is_empty() {
+                                released.push(p.pid);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if a.watch.contains(&p.pid) {
+                if busy {
+                    a.watch.remove(&p.pid);
+                    match hold_back(p, &a.profile, None, true) {
+                        Some(t) => {
+                            a.touched.insert(p.pid, t);
+                            a.journal_dirty = true;
+                        }
+                        None => {
+                            a.skip.insert(p.pid);
+                        }
+                    }
+                }
+                continue;
+            }
+            if config::contains(&cfg.never_touch, lc) || config::is_input_path(lc) || config::contains(&cfg.anticheat_protected, lc) {
                 a.skip.insert(p.pid);
                 continue;
             }
@@ -1178,20 +1523,36 @@ impl Engine {
                 }
                 continue;
             }
-            let eligible = a.profile.throttle_background
+            let eligible = (a.profile.throttle_background || steer.is_some())
                 && !config::contains(&a.profile.triggers, lc)
                 && !self.games.contains_key(&p.pid)
                 && !(a.target_pid != 0 && p.ppid == a.target_pid)
                 && (p.session == self.own_session || config::contains(&cfg.background_hogs, lc))
-                && (8..=10).contains(&p.base_priority);
-            if eligible {
-                if let Some(t) = throttle_process(p, &a.profile) {
+                // from Low up to Above normal; High and Realtime apps asked for it, leave them
+                && (4..=10).contains(&p.base_priority);
+            if !eligible {
+                a.skip.insert(p.pid);
+                continue;
+            }
+            let throttle_it = a.profile.throttle_background && busy;
+            let held = if throttle_it || steer.is_some() { hold_back(p, &a.profile, steer, throttle_it) } else { None };
+            match held {
+                Some(t) => {
                     a.touched.insert(p.pid, t);
                     a.journal_dirty = true;
-                    continue;
+                }
+                // nothing to do yet (idle, and no steering on this PC): watch it
+                None if a.profile.throttle_background && !throttle_it => {
+                    a.watch.insert(p.pid);
+                }
+                None => {
+                    a.skip.insert(p.pid);
                 }
             }
-            a.skip.insert(p.pid);
+        }
+        for pid in released {
+            a.touched.remove(&pid);
+            a.watch.insert(pid);
         }
         for (pid, name) in to_close {
             if process::kill(pid) {
@@ -1207,20 +1568,40 @@ impl Engine {
             && self.last_trim.map_or(true, |t| t.elapsed() >= TRIM_COOLDOWN)
         {
             let m = memory::status();
-            if m.load >= 80 || m.avail < 1536 * 1024 * 1024 {
+            if memory_is_short(&m) {
+                // The biggest idle background apps hand their memory back first. Busy ones would
+                // only page it straight back in, and small helpers aren't worth the disk reads.
+                let mut idle: Vec<(u32, u64)> = self
+                    .procs
+                    .iter()
+                    .filter(|p| a.watch.contains(&p.pid) || a.touched.get(&p.pid).is_some_and(|t| t.role == Role::Background))
+                    .filter(|p| p.working_set >= TRIM_MIN_WORKING_SET && Some(p.pid) != a.fg_exempt)
+                    .filter(|p| self.usage.get(&p.pid).is_some_and(|u| u.cpu_avg < 1.0))
+                    .filter(|p| a.trimmed.get(&p.pid).map_or(true, |t| t.elapsed() >= TRIM_AGAIN))
+                    .map(|p| (p.pid, p.working_set))
+                    .collect();
+                idle.sort_by(|x, y| y.1.cmp(&x.1));
                 let mut n = 0;
-                for (pid, t) in &a.touched {
-                    if t.role == Role::Background && process::trim_working_set(*pid) {
+                for (pid, _) in idle.into_iter().take(TRIM_MAX_APPS) {
+                    if process::trim_working_set(pid) {
+                        a.trimmed.insert(pid, Instant::now());
                         n += 1;
                     }
                 }
                 self.last_trim = Some(Instant::now());
-                let freed = memory::status().avail.saturating_sub(m.avail);
-                if n > 0 && freed > 64 * 1024 * 1024 {
-                    events.push((
-                        EventKind::Info,
-                        format!("RAM was {}% full — freed {} from {n} background apps for the game", m.load, sys::fmt_bytes(freed)),
-                    ));
+                if n > 0 {
+                    a.session.cleaned();
+                    let freed = memory::status().avail.saturating_sub(m.avail);
+                    if freed > 64 * 1024 * 1024 {
+                        events.push((
+                            EventKind::Info,
+                            format!(
+                                "RAM was nearly full ({} free) — {n} idle background apps handed back {} for the game",
+                                sys::fmt_bytes(m.avail),
+                                sys::fmt_bytes(freed)
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -1247,12 +1628,69 @@ impl Engine {
                         if memory::purge_standby().is_ok() {
                             a.purges += 1;
                             self.last_purge = Some(Instant::now());
+                            a.session.cleaned();
                             events.push((
                                 EventKind::Info,
                                 format!("Freed {} of standby memory (free was {})", sys::fmt_bytes(standby), sys::fmt_bytes(free)),
                             ));
                         }
                     }
+                }
+            }
+        }
+
+        // Evidence: frame times and what the PC was doing, and the guards that act on it.
+        let in_focus = self.in_focus(a.target_pid);
+        let hard_faults = self.usage.get(&a.target_pid).map(|u| u.hard_faults);
+        let top = self.top_background(a.target_pid);
+        for alert in a.session.tick(a.target_pid, in_focus, hard_faults, top) {
+            match alert {
+                Alert::Starving => {
+                    let raised_by_avix = a.profile.priority == TargetPriority::High && a.target_touched.is_some();
+                    let launch_high = a.protected_target && crate::tweaks::launch_priority(&a.target_name) == Some(3);
+                    if raised_by_avix && process::set_priority(a.target_pid, process::PRIO_ABOVE_NORMAL) {
+                        events.push((
+                            EventKind::Warn,
+                            format!(
+                                "Other apps were waiting for the CPU while {} ran at High priority (hotkeys, voice chat and peripherals can lag) — lowered it to Above normal for this session",
+                                a.target_name
+                            ),
+                        ));
+                    } else if launch_high {
+                        events.push((
+                            EventKind::Warn,
+                            format!(
+                                "Other apps are waiting for the CPU while {} runs at High launch priority (hotkeys, voice chat and peripherals can lag) — set its launch priority to Above normal in Profiles",
+                                a.target_name
+                            ),
+                        ));
+                    } else {
+                        events.push((
+                            EventKind::Warn,
+                            "Every CPU core is busy: other apps are waiting for CPU time. Closing heavy background apps or lowering the game's settings will help more than any tweak".into(),
+                        ));
+                    }
+                }
+                Alert::SpeedLimited(pct) => {
+                    let on_avix_plan = power::active().is_some_and(|g| power::name_of(&g) == power::AVIX_PLAN_NAME);
+                    if on_avix_plan && !a.plan_relaxed && power::relax_avix_plan(true) {
+                        a.plan_relaxed = true;
+                        events.push((
+                            EventKind::Warn,
+                            format!("The CPU is being held to {pct}% of its speed (usually heat) — Avix let idle cores slow down to cool it. If this keeps happening, check the cooling: dust, fan curve, laptop on a soft surface"),
+                        ));
+                    } else {
+                        events.push((
+                            EventKind::Warn,
+                            format!("The CPU is being held to {pct}% of its speed (usually heat, sometimes a power limit). Check the cooling: dust, fan curve, laptop on a soft surface"),
+                        ));
+                    }
+                }
+                Alert::DriverLatency => {
+                    events.push((
+                        EventKind::Warn,
+                        "A driver keeps holding a CPU core (high DPC / interrupt time), which causes stutter and input lag no optimizer can fix. Update the graphics, network and audio drivers; the free tool LatencyMon names the driver".into(),
+                    ));
                 }
             }
         }
@@ -1294,6 +1732,9 @@ impl Engine {
                 }
             }
         }
+        if a.plan_relaxed {
+            power::relax_avix_plan(false);
+        }
         if a.timer_set {
             ntdll::request_timer_resolution(false);
         }
@@ -1308,6 +1749,11 @@ impl Engine {
             EventKind::Info,
             format!("Boost off: {} restored after {mins} min ({restored} apps back to normal)", a.profile.name),
         );
+        if let Some(r) = a.session.record(&a.target_name, &a.profile.name, mins, true) {
+            self.event(EventKind::Info, format!("{} session: {}", r.game, session::describe(&r)));
+            self.history.push(r);
+            session::save_history(&mut self.history);
+        }
         for w in warnings {
             self.event(EventKind::Warn, w);
         }
@@ -1327,6 +1773,9 @@ impl Engine {
             return;
         }
         self.deactivate();
+        // a paused session being measured ends here too
+        self.mode = Mode::Auto;
+        self.observe();
         self.shut_down = true;
         if let Some(mut c) = self.ui_child.take() {
             let _ = c.kill();
@@ -1349,6 +1798,7 @@ impl Engine {
                     self.update_force = true;
                     self.tick();
                 }
+                Command::InstallUpdate => self.install_update(),
             }
         }
         exit
@@ -1450,7 +1900,14 @@ impl Engine {
             since_secs: a.since.elapsed().as_secs(),
             power_plan: a.plan_name.clone(),
             prev_power_plan: if a.plan_applied.is_some() { a.prev_plan_name.clone() } else { String::new() },
-            throttled: a.touched.values().filter(|t| t.role == Role::Background).count() as u32,
+            throttled: a.touched.values().filter(|t| t.role == Role::Background && t.throttled()).count() as u32,
+            steered: a.touched.values().filter(|t| t.steered).count() as u32,
+            idle: (a.watch.len() + a.touched.values().filter(|t| t.role == Role::Background && !t.throttled()).count()) as u32,
+            plan_relaxed: a.plan_relaxed,
+            session: Some(a.session.info(&match &self.background_cores {
+                Some(b) if a.profile.steer_background => format!("{} of {}", b.logical, b.total),
+                _ => String::new(),
+            })),
             raised: a.touched.values().filter(|t| t.role == Role::Companion).count() as u32
                 + a.target_touched.is_some() as u32,
             services_paused: a.stopped_services.clone(),
@@ -1477,6 +1934,12 @@ impl Engine {
             detected_games: self.detected.clone(),
             events: self.events.iter().cloned().collect(),
             update: self.updater.status(),
+            history: self.history.clone(),
+            observing: self.observed.as_ref().map(|o| ipc::ObservedInfo {
+                target: o.name.clone(),
+                since_secs: o.since.elapsed().as_secs(),
+                session: o.session.info(""),
+            }),
         };
         *lock(&self.shared.status) = st;
     }

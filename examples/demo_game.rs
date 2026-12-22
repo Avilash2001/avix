@@ -10,13 +10,54 @@
 //!   avix-demo-game.exe [--pos X,Y]               a window with a moving scene (for demos)
 //!   avix-demo-game.exe --calibrate 4             print the work units that take ~4 ms per frame
 //!   avix-demo-game.exe --load 16                 no window: 16 busy threads (background load)
-//!   avix-demo-game.exe --bench 30 --warmup 6 --work N --out result.json [--pos X,Y]
+//!   avix-demo-game.exe --bench 30 --warmup 6 --work N --out result.json [--pos X,Y] [--workers W]
 //!       uncapped frames, each doing N work units on the main thread (like a CPU-bound game);
 //!       records frame times after the warm-up, writes average FPS and 1% / 0.1% lows, exits.
+//!       With --workers W, every frame also hands N/2 work units to each of W worker threads and
+//!       waits for all of them, like a game engine's job system: one late worker makes the whole
+//!       frame late, which is how background load shows up in real games.
 
 use eframe::egui::{self, pos2, vec2, Color32, Rect, Stroke};
 use std::hint::black_box;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
+
+/// Per-frame jobs for worker threads: send the work to each, then wait for every answer.
+struct Workers {
+    jobs: Vec<Sender<u64>>,
+    done: Receiver<()>,
+}
+
+impl Workers {
+    fn new(n: usize) -> Self {
+        let (done_tx, done) = channel();
+        let jobs = (0..n)
+            .map(|_| {
+                let (tx, rx) = channel::<u64>();
+                let done_tx = done_tx.clone();
+                std::thread::spawn(move || {
+                    while let Ok(units) = rx.recv() {
+                        work(units);
+                        if done_tx.send(()).is_err() {
+                            break;
+                        }
+                    }
+                });
+                tx
+            })
+            .collect();
+        Self { jobs, done }
+    }
+
+    fn frame(&self, units: u64) {
+        for j in &self.jobs {
+            let _ = j.send(units);
+        }
+        for _ in &self.jobs {
+            let _ = self.done.recv();
+        }
+    }
+}
 
 /// One unit of CPU work: a small integer hash loop the optimizer can't remove.
 fn work(units: u64) -> u64 {
@@ -75,6 +116,7 @@ fn main() {
             out: arg("--out").unwrap_or_else(|| "demo-game-result.json".into()),
             frames: Vec::with_capacity(100_000),
             done: false,
+            workers: arg("--workers").and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0).map(Workers::new),
         }),
         fps: 0.0,
     };
@@ -89,6 +131,7 @@ struct Bench {
     /// Frame times in ms, recorded after the warm-up.
     frames: Vec<f64>,
     done: bool,
+    workers: Option<Workers>,
 }
 
 struct Game {
@@ -140,6 +183,9 @@ impl eframe::App for Game {
         }
         self.last = Some(now);
         if let Some(b) = &self.bench {
+            if let Some(w) = &b.workers {
+                w.frame(b.units / 2);
+            }
             work(b.units); // the CPU-bound part of the frame
         }
 

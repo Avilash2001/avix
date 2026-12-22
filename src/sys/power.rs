@@ -59,7 +59,7 @@ const TUNING: &[(u128, u128, u32)] = &[
     // PCI Express Link State Power Management: off
     (0x501a4d13_42af_4429_9fd1_a8218c268e20, 0xee12f906_d277_404b_b6da_e5fa1a576df5, 0),
     // Minimum processor state: 100 %
-    (0x54533251_82be_4824_96c1_47b60b740d00, 0x893dee8e_2bef_41e0_89c6_b55d0929964c, 100),
+    (PROCESSOR, MIN_PROCESSOR_STATE, 100),
     // Core parking: keep 100 % of cores unparked
     (0x54533251_82be_4824_96c1_47b60b740d00, 0x0cc5b647_c1df_4637_891a_dec35c318583, 100),
     // Turn off hard disk after: never
@@ -146,10 +146,41 @@ pub fn list() -> Vec<(GUID, String)> {
     out
 }
 
+const PROCESSOR: u128 = 0x54533251_82be_4824_96c1_47b60b740d00;
+const MIN_PROCESSOR_STATE: u128 = 0x893dee8e_2bef_41e0_89c6_b55d0929964c;
+
+fn tune(g: &GUID) {
+    unsafe {
+        for &(sub, setting, value) in TUNING {
+            let (sub, setting) = (guid(sub), guid(setting));
+            PowerWriteACValueIndex(std::ptr::null_mut(), g, &sub, &setting, value);
+            PowerWriteDCValueIndex(std::ptr::null_mut(), g, &sub, &setting, value);
+        }
+    }
+}
+
+/// Let idle cores slow down on the Avix plan (minimum processor state 5 % instead of 100 %), or
+/// put it back. Used when the CPU is being speed-limited by heat: cores held at full speed while
+/// idle only add to it. Takes effect at once when the plan is the active one.
+pub fn relax_avix_plan(relax: bool) -> bool {
+    let Some((g, _)) = list().into_iter().find(|(_, n)| n == AVIX_PLAN_NAME) else { return false };
+    let (sub, setting) = (guid(PROCESSOR), guid(MIN_PROCESSOR_STATE));
+    let value = if relax { 5 } else { 100 };
+    unsafe {
+        PowerWriteACValueIndex(std::ptr::null_mut(), &g, &sub, &setting, value);
+        PowerWriteDCValueIndex(std::ptr::null_mut(), &g, &sub, &setting, value);
+    }
+    // re-applying the active plan makes Windows pick up the changed value
+    !active().is_some_and(|a| same(&a, &g)) || set_active(&g).is_ok()
+}
+
 /// Find the Avix plan, or create it by duplicating Ultimate Performance
 /// (falling back to High Performance) and tuning latency-relevant settings.
 pub fn ensure_avix_plan() -> Result<GUID, String> {
     if let Some((g, _)) = list().into_iter().find(|(_, n)| n == AVIX_PLAN_NAME) {
+        // Re-tune every time: a plan made by an older Avix follows today's settings, and one
+        // left relaxed by a crash goes back to normal.
+        tune(&g);
         return Ok(g);
     }
     let mut created: Option<GUID> = None;
@@ -174,12 +205,8 @@ pub fn ensure_avix_plan() -> Result<GUID, String> {
             name.as_ptr(),
             name.len() as u32,
         );
-        for &(sub, setting, value) in TUNING {
-            let (sub, setting) = (guid(sub), guid(setting));
-            PowerWriteACValueIndex(std::ptr::null_mut(), &g, &sub, &setting, value);
-            PowerWriteDCValueIndex(std::ptr::null_mut(), &g, &sub, &setting, value);
-        }
     }
+    tune(&g);
     Ok(g)
 }
 

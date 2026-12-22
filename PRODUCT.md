@@ -69,7 +69,10 @@ kernel anti-cheat. Every debloat tweak records the original value first and has 
 - Measured footprint on a Ryzen 7 5700X / RTX 3060 / 16 GB (README): engine ~2.5 MB RAM,
   ~0.02 % CPU; dashboard ~53 MB RAM while open; 4.9 MB exe.
 - Screenshots in `docs/screenshots/` (to be replaced by the redesign).
-- No testimonials, user counts, benchmarks of FPS gains or press exist. Do not invent any.
+- Synthetic benchmarks only (docs/benchmarks.md, 2026-12-22, one PC): no difference with spare
+  cores; about 10 % from background cores once the CPU is oversubscribed; 30 → 136 FPS in a
+  simulated 4-core, oversubscribed case. Quote them as synthetic, with that context.
+- No testimonials, user counts, real-game benchmarks or press exist. Do not invent any.
 
 ## Product Principles
 

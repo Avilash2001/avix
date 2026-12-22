@@ -411,6 +411,7 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         let status = self.engine_status();
+        let mut go_dashboard = false;
         ui.horizontal(|ui| {
             ui.set_height(36.0);
             ui.label(tw("avix", 21.0, W::Bold).extra_letter_spacing(-0.9));
@@ -430,8 +431,14 @@ impl App {
                             chip_icon(ui, Some(icon::LOCK), "Limited mode", Tone::Warn);
                         }
                         if let Some(u) = &s.update.available {
-                            if Btn::new(Kind::Secondary, &format!("Avix {} is out", u.version)).icon(icon::DOWNLOAD).small().show(ui).clicked() {
-                                crate::sys::elevation::open_url(&u.url);
+                            if Btn::new(Kind::Secondary, &format!("Avix {} is out", u.version))
+                                .icon(icon::DOWNLOAD)
+                                .small()
+                                .show(ui)
+                                .on_hover_text("Open the dashboard page with the Update button")
+                                .clicked()
+                            {
+                                go_dashboard = true;
                             }
                         }
                     }
@@ -441,6 +448,9 @@ impl App {
                 }
             });
         });
+        if go_dashboard {
+            self.go(Page::Dashboard);
+        }
     }
 
     /// First run: say plainly what Avix changes automatically and what it sends over the network,

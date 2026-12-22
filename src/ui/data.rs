@@ -163,15 +163,54 @@ fn metrics_loop(m: Arc<Mutex<Metrics>>, ctx: egui::Context, rx: Receiver<Request
                     since_secs: since,
                     power_plan: "Avix Ultimate Performance".into(),
                     prev_power_plan: "Balanced".into(),
-                    throttled: 117,
+                    throttled: 6,
+                    idle: 104,
+                    steered: 110,
                     raised: 2,
                     services_paused: vec!["wuauserv".into(), "UsoSvc".into(), "BITS".into()],
                     apps_closed: 1,
-                    standby_purges: 1,
                     timer_resolution: true,
                     protected_target: true,
+                    session: Some(crate::ipc::SessionInfo {
+                        frames_on: true,
+                        fps: 238.0,
+                        avg_fps: 231.4,
+                        low1_fps: 164.9,
+                        hitches: 9,
+                        measured_secs: since.saturating_sub(14),
+                        causes: vec![
+                            ("while chrome.exe was busy".into(), 5),
+                            ("the game reading its memory back from disk".into(), 3),
+                            ("no system cause seen (the game itself, the GPU or the network)".into(), 1),
+                        ],
+                        driver_percent: 1.8,
+                        speed_limit: Some(100),
+                        worst_late_ms: 21,
+                        game_faults: 412,
+                        background_cores: "4 of 16".into(),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 });
+                // sample history, so the comparison and the list can be checked too
+                let rec = |when: &str, minutes: u32, avg: f32, low: f32, hitches: u32, boosted: bool, cause: &str| crate::ipc::SessionRecord {
+                    game: "avix-demo-game.exe".into(),
+                    profile: "Gaming".into(),
+                    when: when.into(),
+                    minutes,
+                    measured_secs: u64::from(minutes) * 55,
+                    avg_fps: avg,
+                    low1_fps: low,
+                    hitches,
+                    worst_ms: 41.0,
+                    causes: if hitches > 0 { vec![(cause.to_string(), hitches)] } else { Vec::new() },
+                    boosted,
+                };
+                s.history = vec![
+                    rec("2026-01-10 20:41:07", 52, 224.0, 151.0, 31, false, "while chrome.exe was busy"),
+                    rec("2026-01-11 21:05:44", 64, 229.0, 166.0, 12, true, "no system cause seen (the game itself, the GPU or the network)"),
+                    rec("2026-01-12 19:30:12", 38, 232.0, 168.0, 6, true, "the game reading its memory back from disk"),
+                ];
             }
             s
         });

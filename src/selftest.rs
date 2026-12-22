@@ -41,12 +41,15 @@ pub fn run() -> String {
     // AVIX_SELFTEST_ONLY=timer,apps,...  runs a subset.
     let only = std::env::var("AVIX_SELFTEST_ONLY").ok();
     let want = |s: &str| only.as_deref().map_or(true, |o| o.split(',').any(|x| x.trim() == s));
-    let sections: [(&str, fn(&mut Report)); 10] = [
+    let sections: [(&str, fn(&mut Report)); 13] = [
         ("restore", restore_point),
         ("power", power_plans),
         ("standby", standby),
         ("timer", timer),
         ("process", process_ops),
+        ("steer", steering),
+        ("signals", signals),
+        ("frames", frames),
         ("ifeo", launch_priority),
         ("startup", startup_items),
         ("autostart", autostart),
@@ -99,6 +102,13 @@ fn power_plans(r: &mut Report) {
             r.check("tuned: min processor state 100%", minproc == Some(100), format!("{minproc:?}"));
             r.check("tuned: core parking off", parking == Some(100), format!("{parking:?}"));
             r.check("switch to Avix plan", power::set_active(&g).is_ok() && power::active().is_some_and(|a| power::same(&a, &g)), "");
+            // heat guard: idle cores may slow down, and back
+            let min_state = |g| power::read_ac(g, 0x54533251_82be_4824_96c1_47b60b740d00, 0x893dee8e_2bef_41e0_89c6_b55d0929964c);
+            r.check("heat guard relaxes min processor state", power::relax_avix_plan(true) && min_state(&g) == Some(5), format!("{:?}", min_state(&g)));
+            r.check("...and the plan stays active", power::active().is_some_and(|a| power::same(&a, &g)), "");
+            r.check("heat guard restores it", power::relax_avix_plan(false) && min_state(&g) == Some(100), format!("{:?}", min_state(&g)));
+            let _ = power::relax_avix_plan(true);
+            r.check("a plan left relaxed is re-tuned on the next boost", power::ensure_avix_plan().is_ok() && min_state(&g) == Some(100), format!("{:?}", min_state(&g)));
             if let Some(b) = before {
                 r.check("switch back", power::set_active(&b).is_ok() && power::active().is_some_and(|a| power::same(&a, &b)), "");
             }
@@ -177,6 +187,74 @@ fn process_ops(r: &mut Report) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+fn steering(r: &mut Report) {
+    use crate::sys::cpuset;
+    r.section("background cores (CPU sets, on a throwaway ping.exe)");
+    let cpus = cpuset::cpus();
+    let set = cpuset::background_set(&cpus);
+    r.note(format!(
+        "{} logical processors; background cores: {}",
+        cpus.len(),
+        set.as_ref().map_or("none (CPU too small to set any aside)".to_string(), |b| format!("{} of {} {:?}", b.logical, b.total, b.ids))
+    ));
+    r.check("CPU topology is readable", cpus.len() == process::logical_cpus(), format!("{}", cpus.len()));
+    // steer to the chosen set, or to one processor where this PC has no set
+    let ids: Vec<u32> = set.map(|b| b.ids).unwrap_or_else(|| cpus.iter().take(1).map(|c| c.id).collect());
+    let Ok(mut child) = sys::hidden_cmd(&sys::system32("PING.EXE")).args(["-n", "20", "127.0.0.1"]).spawn() else {
+        r.check("spawn test process", false, "");
+        return;
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    match process::ProcHandle::open_rw(child.id()) {
+        Some(h) => {
+            let before = h.default_cpu_sets();
+            r.check("a new process has no CPU sets", before == Some(Vec::new()), format!("{before:?}"));
+            r.check("steer to the background cores", h.set_default_cpu_sets(&ids) && h.default_cpu_sets().as_deref() == Some(&ids[..]), format!("{:?}", h.default_cpu_sets()));
+            r.check("clear (back to anywhere)", h.set_default_cpu_sets(&[]) && h.default_cpu_sets() == Some(Vec::new()), format!("{:?}", h.default_cpu_sets()));
+        }
+        None => r.check("open test process", false, sys::error_text(sys::last_error())),
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn signals(r: &mut Report) {
+    use crate::sys::perf;
+    r.section("health signals (read-only)");
+    let mut d = perf::DriverLoadSampler::default();
+    d.sample();
+    let canary = perf::Canary::start();
+    std::thread::sleep(Duration::from_millis(600));
+    let load = d.sample();
+    r.check("driver (DPC + interrupt) time", load.is_some_and(|l| (0.0..=100.0).contains(&l.worst_cpu)), format!("{load:?}"));
+    let limit = perf::cpu_speed_limit();
+    r.check("CPU speed limit", limit.is_some_and(|p| (1..=100).contains(&p)), format!("{limit:?} % of full speed"));
+    let late = canary.take();
+    r.check("CPU starvation canary", late < 1000, format!("woke {late} ms late at worst"));
+    let w = crate::sys::devices::wireless();
+    r.note(format!("wireless: {:?}, bluetooth: {}", w.receivers, w.bluetooth));
+}
+
+fn frames(r: &mut Report) {
+    use crate::sys::etw;
+    r.section("frame-time capture (Windows graphics events)");
+    match etw::FrameCapture::start() {
+        Ok(cap) => {
+            r.check("start the trace session", true, etw::session_name());
+            // nothing is presenting for pid 4, so this only proves the plumbing runs and stops
+            cap.set_target(4, true);
+            std::thread::sleep(Duration::from_millis(1500));
+            let s = cap.summary();
+            r.check("an app that draws nothing has no frames", s.frames == 0, format!("{s:?}"));
+            drop(cap);
+            std::thread::sleep(Duration::from_millis(500));
+            r.check("the session is gone after stopping", !etw::stop_by_name(&etw::session_name()), "");
+        }
+        Err(e) => r.check("start the trace session", false, e),
+    }
+    r.note(etw::probe(3));
 }
 
 fn launch_priority(r: &mut Report) {

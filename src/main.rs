@@ -49,6 +49,14 @@ fn main() {
         return;
     }
 
+    #[cfg(debug_assertions)]
+    if let Some(i) = args.iter().position(|a| a.eq_ignore_ascii_case("--frameprobe")) {
+        // Which graphics events each process sends (debug builds only, needs admin).
+        let secs = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(5);
+        let _ = std::fs::write(sys::data_dir().join("avix-frameprobe.txt"), sys::etw::probe(secs));
+        return;
+    }
+
     let role = if has("--ui") { "ui" } else { "engine" };
     logging::init(role);
     std::panic::set_hook(Box::new(|info| {
@@ -69,6 +77,11 @@ fn main() {
     if has("--restore") {
         engine::journal::restore_from_disk();
         return;
+    }
+
+    // Started by an engine that just updated itself: wait for it to exit, so this one can take over.
+    if let Some(pid) = args.iter().position(|a| a == "--wait-pid").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok()) {
+        sys::process::wait_for_exit(pid, 15_000);
     }
 
     let open_ui = !has("--tray");

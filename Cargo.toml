@@ -1,6 +1,6 @@
 [package]
 name = "avix"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 description = "Avix - real-time Windows performance optimizer and debloater"
 license = "MIT"
@@ -20,6 +20,7 @@ serde_json = "1"
 version = "0.59"
 features = [
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -35,6 +36,8 @@ features = [
     "Win32_System_Threading",
     "Win32_System_Performance",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Time",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",

@@ -140,7 +140,7 @@ unsafe fn show_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
     append(menu, MF_STRING | MF_GRAYED, 0, &format!("Avix — {status}"));
     if let Some(u) = &update {
-        append(menu, MF_STRING, ID_UPDATE, &format!("Update available: Avix {} — download…", u.version));
+        append(menu, MF_STRING, ID_UPDATE, &format!("Update to Avix {} (download, verify, restart)", u.version));
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     append(menu, MF_STRING, ID_OPEN, "Open dashboard");
@@ -185,9 +185,7 @@ unsafe fn show_menu(hwnd: HWND) {
             return;
         }
         ID_UPDATE => {
-            if let Some(u) = &update {
-                crate::sys::elevation::open_url(&u.url);
-            }
+            with_engine(|e| e.install_update());
         }
         c if c >= ID_ON_BASE && c < ID_ON_BASE + profiles.len() => {
             let name = profiles[c - ID_ON_BASE].clone();
@@ -220,6 +218,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_TIMER if wp == TIMER_ID => {
             with_engine(|e| e.tick());
+            if with_engine(|e| e.wants_exit()).unwrap_or(false) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
             refresh_tray(hwnd);
             0
         }
@@ -249,13 +251,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     with_engine(|e| e.open_ui());
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
-                // clicking a balloon: the update one opens the download page, others the dashboard
-                NIN_BALLOONUSERCLICK => match with_engine(|e| e.update_available()).flatten() {
-                    Some(u) => crate::sys::elevation::open_url(&u.url),
-                    None => {
-                        with_engine(|e| e.open_ui());
-                    }
-                },
+                // clicking a balloon opens the dashboard (the update one has its button there)
+                NIN_BALLOONUSERCLICK => {
+                    with_engine(|e| e.open_ui());
+                }
                 _ => {}
             }
             0

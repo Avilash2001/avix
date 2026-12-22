@@ -1,7 +1,10 @@
 //! Thin, safe-ish wrappers over the Win32 / NT APIs Avix needs.
 
+pub mod cpuset;
+pub mod devices;
 pub mod display;
 pub mod elevation;
+pub mod etw;
 pub mod games;
 pub mod http;
 pub mod gpu;
@@ -9,6 +12,7 @@ pub mod hardware;
 pub mod memory;
 pub mod net;
 pub mod ntdll;
+pub mod perf;
 pub mod power;
 pub mod process;
 pub mod registry;

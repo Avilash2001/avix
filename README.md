@@ -32,13 +32,14 @@ it was when you're done.
 
 |                              | Measured on a Ryzen 7 5700X / RTX 3060 / 16 GB                                  |
 |------------------------------|---------------------------------------------------------------------------------|
-| **Engine** (tray, always on) | ~2.5 MB private RAM, ~0.02 % CPU                                                |
+| **Engine** (tray, always on) | ~2.5 MB private RAM, ~0.02 % CPU (about 5 MB and under 0.1 % while it measures a game) |
 | **Dashboard** (only while open) | ~55 MB RAM (mostly the GPU driver), ~0.06 % CPU — fully freed when closed    |
 | **Binary**                   | a single 4.1 MB `Avix.exe`, no runtime, no installer                            |
 
 <p align="center">
   <a href="../../releases/latest"><b>Download Avix.exe</b></a> ·
   <a href="#what-the-boost-does">What it does</a> ·
+  <a href="#proof-not-promises">Proof</a> ·
   <a href="#debloat--tweaks">Debloat</a> ·
   <a href="#health-check">Health check</a> ·
   <a href="#using-it">Using it</a> ·
@@ -55,17 +56,51 @@ When an app from a profile starts (or *any* game is detected), Avix:
 | | |
 |---|---|
 | **1. Power plan** | Switches to *Avix Ultimate Performance* — a copy of Windows' hidden Ultimate plan, tuned for latency: USB selective suspend **off** (no sleepy mice or headsets), PCIe link power saving off, cores never parked, CPU min state 100 %, no disk/system sleep. Your previous plan comes back after. |
-| **2. Your game first** | Raises the game to High priority and opts it out of EcoQoS. |
-| **3. Everything else waits** | Background apps in your session get Below-normal CPU priority, *Efficiency mode* (EcoQoS), lower memory priority and **low disk I/O priority**, so they stop stealing CPU time and disk bandwidth from the game. The window you're looking at is always exempt, so alt-tab stays snappy. |
-| **4. No surprise downloads** | Pauses Windows Update, Update Orchestrator, Delivery Optimization and BITS, so nothing downloads, installs or seeds updates mid-match (the #1 hidden cause of random network lag), and restarts them after. |
-| **5. Memory when it's tight** | Cleans the standby list when RAM runs low (like ISLC), and at 80 % RAM use makes throttled background apps hand their memory back. A big difference on 8 GB PCs. |
-| **6. The right GPU** | Laptops with two GPUs: sets Windows' graphics preference so each boosted game runs on the dedicated GPU from its next launch. Choices you made yourself are never overridden. |
-| **7. Optional extras** | Requests 0.5 ms timer resolution, closes apps you pick, keeps companions (e.g. OBS) responsive. |
+| **2. Your game first** | Raises the game one step, to Above-normal priority, and opts it out of EcoQoS. Not High: Windows' own documentation warns that High starves other apps, the ones that handle your hotkeys, voice chat and peripherals included. If you choose High anyway, Avix steps it down when other apps start waiting for the CPU. |
+| **3. Cores kept clear** | Background apps are kept on a few *background cores* (CPU sets, the mechanism Windows Game Mode was built on), so the rest stay clear for the game. On Intel P/E-core CPUs those are the efficiency cores; on other CPUs with six or more cores, the last quarter. It's a scheduling preference, not a hard affinity: nothing is ever blocked from running. Smaller CPUs are left alone. |
+| **4. Busy apps wait, idle apps are left alone** | A background app that is actually using the CPU or disk gets Below-normal CPU priority, *Efficiency mode* (EcoQoS), lower memory priority and **low disk I/O priority**, and gets its normal priority back once it has been quiet for 30 seconds. Idle apps are not throttled: they'd gain nothing, and some of them (hotkey tools, overlays, peripheral software) are asked by Windows about every key press, so slowing them delays your keyboard. The window you're looking at is always exempt. |
+| **5. No surprise downloads** | Pauses Windows Update, Update Orchestrator, Delivery Optimization and BITS, so nothing downloads, installs or seeds updates mid-match (the #1 hidden cause of random network lag), and restarts them after. |
+| **6. Memory when it's really tight** | When less than 7 % of RAM (or 1 GB) is available, the biggest idle background apps hand their memory back, at most every two minutes. A big difference on 8 GB PCs. (The ISLC-style standby cleaner is still there, but off by default: on Windows 10 and 11 it rarely helps and makes games re-read files from disk.) |
+| **7. Heat guard** | If Windows reports the CPU is being speed-limited (usually a hot laptop), Avix stops holding idle cores at full speed for the rest of the session and tells you. |
+| **8. The right GPU** | Laptops with two GPUs: sets Windows' graphics preference so each boosted game runs on the dedicated GPU from its next launch. Choices you made yourself are never overridden. |
+| **9. Optional extras** | Requests 0.5 ms timer resolution, closes apps you pick, keeps companions (e.g. OBS) responsive. |
 
 Everything also applies to apps that start mid-boost, and is restored *exactly* afterwards — original
-priority, EcoQoS state, memory and I/O priority, per process. A crash-safe journal means that even if Avix
+priority, EcoQoS state, memory and I/O priority and CPU sets, per process. A crash-safe journal means that even if Avix
 is killed mid-boost, the next start undoes it; the power plan and paused services, which outlive Avix,
 are written to it (and flushed to disk) before they change.
+
+### Proof, not promises
+
+"Is it doing anything?" is a fair question to ask of any optimizer, so Avix measures it. While a boost
+runs it reads Windows' own graphics events (the stream the Xbox Game Bar FPS counter, PresentMon and
+CapFrameX use) and shows the boosted app's **frame rate, 1 % low and hitches** — a hitch being a frame that
+took at least three times as long as usual. Nothing is injected into the game and none of its memory is
+read; it works beside kernel anti-cheat like the rest of Avix.
+
+For every hitch, Avix notes what the PC was doing at that moment:
+
+| It coincided with | What that points to |
+|---|---|
+| the game reading its memory back from disk | not enough RAM: close the browser, add memory |
+| the CPU being slowed down | heat or a power limit: cooling, dust, laptop on a soft surface |
+| every CPU core being busy | the CPU is the limit: fewer background apps, lower settings |
+| a driver holding a CPU core | a driver problem (DPC / interrupt time): update GPU, network and audio drivers |
+| a busy background app, named | that app |
+| Avix's own memory cleaning | Avix says so, and you can switch that option off |
+| nothing on the system side | the game itself, the GPU or the network: no Windows tweak will fix it |
+
+Each session's numbers are kept (on your PC only). Games you play while Avix is **paused** are measured
+too, with nothing changed, and the dashboard puts the two side by side per game: boosted against paused,
+FPS, 1 % low and hitches an hour. That's what the boost is worth on *your* hardware. Turn the measurement off in
+**Settings → Measurement**.
+
+**What to expect.** A boost is worth a lot when programs compete with the game, and nothing when
+they don't. In a synthetic test on a 16-thread CPU, frame rates were the same with Avix on or off
+until there were more busy background threads than the CPU has; then keeping them off the game's cores
+was worth about 10 %. Pinned to 4 cores with 8 busy background threads, the same test went from
+30 FPS (1 % low 15) with Avix off to 136 FPS (1 % low 127) with it on. Method and all the numbers:
+[docs/benchmarks.md](docs/benchmarks.md).
 
 ### Anti-cheat safe (VALORANT, LoL, Fortnite, Apex, CoD …)
 
@@ -75,15 +110,17 @@ not the engine, not the dashboard's Processes page, not `--diag` — it optimize
 game. To raise a protected game's own priority, Avix uses Windows'
 built-in *launch priority* (Image File Execution Options `CpuPriorityClass`), which Windows applies when
 the game starts. Anti-cheat services, voice chat, audio and peripheral software (G HUB, Synapse, iCUE…)
-are on a **never touch** list.
+are on a **never touch** list, and hotkey / remapping tools, overlays and keyboard and mouse makers'
+software are always left alone, whatever that list says.
 
 ### Profiles (all editable)
 
 | Profile | Triggers (examples) | Notes |
 |---|---|---|
-| **Gaming** | VALORANT, CS2, Fortnite, Apex, LoL, Overwatch, R6, CoD, GTA V, Rocket League, Dota 2, Marvel Rivals… | High priority, standby cleaner, OBS kept responsive |
+| **Gaming** | VALORANT, CS2, Fortnite, Apex, LoL, Overwatch, R6, CoD, GTA V, Rocket League, Dota 2, Marvel Rivals… | Above-normal priority, background cores, OBS kept responsive |
 | **Streaming** | OBS, Streamlabs, XSplit | Above-normal priority for the encoder |
-| **AI / Compute** | Ollama, llama.cpp, LM Studio, KoboldCpp, Jan, GPT4All, ComfyUI, Blender | Only boosts while the app is actually working (CPU threshold) |
+| **AI / Compute** | Ollama, llama.cpp, LM Studio, KoboldCpp, Jan, GPT4All, ComfyUI, Blender | Only boosts while the app is actually working (CPU threshold); every core stays available to it |
+| **Create & build** | DaVinci Resolve, Premiere Pro, After Effects, Houdini, Maya, Unreal Editor, HandBrake, ffmpeg, MSVC / Clang / Rust compiles | Only while rendering, exporting or compiling; every core stays available |
 
 ### Games it finds on its own
 
@@ -114,7 +151,7 @@ there's a *Create restore point* button.
 
 | Area | What's in it |
 |---|---|
-| **Gaming** | Game DVR background recording off, Game Mode on, mouse acceleration off, MMCSS game priority, optimizations for windowed games (lower latency in borderless mode), VALORANT launch priority; *advanced:* exclusive-fullscreen preference, MPO off, global timer requests, Memory Integrity (HVCI) off — clearly marked as a security trade-off |
+| **Gaming** | Game DVR background recording off, Game Mode on, mouse acceleration off, optimizations for windowed games (lower latency in borderless mode), VALORANT launch priority (Above normal); *optional:* MMCSS game priority (labelled as doing little); *advanced:* exclusive-fullscreen preference, MPO off, global timer requests, Memory Integrity (HVCI) off — clearly marked as a security trade-off that Vanguard may not accept |
 | **Performance** | Foreground CPU reservation, Edge background/startup boost off, Fast Startup off, window animations off… |
 | **Network** | Multimedia network throttling off, **stop Windows uploading updates to strangers (P2P)**, Nagle off for TCP games |
 | **Privacy & AI** | Telemetry minimum + services + scheduled tasks (incl. CompatTelRunner CPU spikes), Copilot off, Recall off, advertising ID, activity history, Bing in Start search… |
@@ -129,6 +166,15 @@ Finds the usual suspects behind stutter, input lag and "network lag": a monitor 
 refresh rate (one-click fix), Wi-Fi instead of Ethernet, **Ethernet linked at 100 Mbps (bad cable)**,
 Game DVR, Game Mode, mouse acceleration, HVCI, a missing page file, low disk space, a pending update
 reboot, too many startup apps — plus a live ping / jitter / packet-loss monitor.
+
+**Keyboard and mouse** — for "my keys stop registering but the mouse still works":
+
+- **wireless receivers crowding the 2.4 GHz band**: a keyboard or mouse dongle next to a wireless-headset
+  dongle, Bluetooth or a USB 3 device, with what to move where
+- **apps that sit in the keyboard's path** (hotkey tools, overlays, peripheral software), listed by name
+- **a game set to start at High priority** (one-click fix to Above normal)
+- **another optimizer running** next to Avix (Process Lasso, Razer Cortex, ISLC…): two of them undo each
+  other's work
 
 **Hardware set-up** — the problems that cost the most FPS, especially on budget PCs, which Avix can spot
 but not change for you:
@@ -189,10 +235,11 @@ the only network traffic, and both can be turned off: [PRIVACY.md](PRIVACY.md).
 (Exit restores everything). **Ctrl+Alt+B** toggles *Boost now* from anywhere.
 
 **Updates:** once a day Avix asks GitHub for the latest release (a single HTTPS request; nothing about
-your PC is sent). When there's a new version, the tray shows a one-time notification (never mid-game),
-the tray menu gets *Update available*, and the dashboard shows a **Download** button. To update, download
-the new `Avix.exe`, exit Avix from the tray, and replace the old file — your settings stay. Turn this
-off, or check right away, in **Settings → Updates**.
+your PC is sent). When there's a new version, the tray shows a one-time notification (never mid-game)
+and the dashboard and tray menu get an **Update now** button. One click downloads the new `Avix.exe` from
+its GitHub release, checks it against the release's SHA-256 checksum, replaces the old file and restarts
+Avix; if a boost is running it waits until that ends. Your settings stay, and nothing is installed if the
+check fails. Turn update checks off, or check right away, in **Settings → Updates**.
 
 ### Command line
 
@@ -206,7 +253,7 @@ Avix.exe --no-elevate run without the UAC prompt (limited mode)
 ```
 
 Data lives in `%LOCALAPPDATA%\Avix\`: `config.json`, logs, `tweak_backup.json`, `boost-journal.json`,
-`update.json` (last update check).
+`update.json` (last update check), `sessions.json` (frame-rate numbers of your last 40 sessions).
 
 ### Uninstall
 
@@ -216,6 +263,13 @@ from the tray → delete `Avix.exe` and `%LOCALAPPDATA%\Avix`.
 ## Honest limits
 
 - Avix can't fix lag caused by your ISP, Wi-Fi interference, the game server, or a GPU that's simply maxed out.
+- It can't fix a radio problem either: a wireless keyboard that drops keys because its receiver sits next
+  to another dongle or a USB 3 port needs the receiver moved (the health check says where).
+- Frame rates are measured for DirectX games (9 to 12) and most Vulkan / OpenGL ones; a game Windows
+  reports no graphics events for shows no numbers. Hitch causes are what the PC was doing at that moment,
+  read every couple of seconds: strong hints, not proof.
+- On a PC with plenty of idle cores and nothing running in the background, a boost has little to do, and
+  the session numbers will say so.
 - VALORANT and CS2 use UDP, so "Nagle off" won't change their ping (it's labelled as such).
 - On Windows 11 a 0.5 ms timer request only reaches games if *Allow global timer-resolution requests* is applied.
 - Some services (e.g. Update Orchestrator) may refuse to pause on some builds — Avix logs it and carries on.
@@ -239,9 +293,12 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1   # -> dist\Avix.exe
   don't `cargo update` those unless you switch to the MSVC toolchain (Visual Studio Build Tools), where the
   pins can be dropped. `build.rs` also provides an empty `libshlwapi.a` stub for the same reason.
 - Code layout:
-  - `src/engine/` – boost state machine, tray + message loop, crash-safe journal
-  - `src/sys/` – Win32/NT wrappers (process snapshot, priorities/EcoQoS/IO priority, power plans, services,
-    registry, memory lists, GPU counters, ICMP ping, displays)
+  - `src/engine/` – boost state machine, tray + message loop, crash-safe journal; `session.rs` holds the
+    per-session evidence (frame times, hitch causes, history)
+  - `src/sys/` – Win32/NT wrappers (process snapshot, priorities/EcoQoS/IO priority, CPU sets, power plans,
+    services, registry, memory lists, GPU counters, ICMP ping, displays); `etw.rs` reads frame times from
+    Windows' graphics events, `perf.rs` the driver-time / CPU-speed / starvation signals, `devices.rs`
+    the wireless receivers
   - `src/tweaks/` – tweak catalogue with backup/revert, Store-app removal, startup apps, scheduled tasks
   - `src/ui/` – egui dashboard (only runs while open); `theme.rs` holds the colour tokens, type and widgets
   - `src/icon_render.rs` – the app and tray icon, drawn in code (also embedded in the exe by `build.rs`)
@@ -259,8 +316,8 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1   # -> dist\Avix.exe
 (`cargo build`, then run `target\debug\avix.exe --selftest` elevated; the report lands in the data
 folder). It round-trips every system-changing feature — restore point, power plan create/tune/switch,
 standby purge, timer resolution, process priority / EcoQoS / memory / I/O priority, launch priority,
-startup toggles, the autostart task, the app-removal script and every not-yet-applied tweak — and checks
-each one ends where it started. For tweaks that check is byte-for-byte: every registry value (and its
+CPU sets (background cores), the heat guard, the frame-time trace session, startup toggles, the autostart
+task, the app-removal script and every not-yet-applied tweak — and checks each one ends where it started. For tweaks that check is byte-for-byte: every registry value (and its
 type), service start type and state, and scheduled task (already-applied tweaks are skipped). Set
 `AVIX_SELFTEST_ONLY=timer,power,...` to run a subset and `AVIX_DATA_DIR` to keep test data separate.
 In debug builds `AVIX_INSTANCE=name` runs a separate engine (own pipe and single-instance lock), so tests
@@ -286,7 +343,7 @@ of a CPU-bound loop) and a background-load mode (`--load N`); see the comments a
 Releases are not code-signed yet. Every release is built from its tag by GitHub Actions from the
 public source, and you can check that your `Avix.exe` is exactly that build:
 
-- **Build provenance** (v0.1.8 and later): with the [GitHub CLI](https://cli.github.com), run
+- **Build provenance** (v0.1.9 and later): with the [GitHub CLI](https://cli.github.com), run
   `gh attestation verify Avix.exe -R Avilash2001/avix`. It confirms the file was built by this
   repository's release workflow, and from which commit.
 - **Checksum:** `Get-FileHash Avix.exe` in PowerShell must match `Avix.exe.sha256` on the release page.
@@ -401,7 +458,6 @@ warning. It names the publisher instead of "Unknown publisher" and stops much so
 
 ### Also worth doing
 
-- A one-click updater (download, verify the SHA-256, swap the exe, restart).
 - Test on Windows 10, and expand per-game defaults.
 
 </details>

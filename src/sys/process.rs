@@ -53,6 +53,10 @@ pub struct ProcInfo {
     /// Private working set - what Task Manager shows as "Memory".
     pub private_ws: u64,
     pub base_priority: i32,
+    /// Times the process had to read memory back from disk (cumulative).
+    pub hard_faults: u32,
+    /// Bytes read + written (cumulative): disk, network and pipes.
+    pub io_bytes: u64,
 }
 
 impl ProcInfo {
@@ -106,6 +110,12 @@ struct SystemProcessInformation {
     pagefile_usage: usize,
     peak_pagefile_usage: usize,
     private_page_count: usize,
+    read_operation_count: i64,
+    write_operation_count: i64,
+    other_operation_count: i64,
+    read_transfer_count: i64,
+    write_transfer_count: i64,
+    other_transfer_count: i64,
 }
 
 /// Reusable process snapshotter. Keeps its buffer between calls so polling allocates nothing big.
@@ -177,6 +187,8 @@ impl Snapshotter {
                 working_set: p.working_set_size as u64,
                 private_ws: p.working_set_private_size.max(0) as u64,
                 base_priority: p.base_priority,
+                hard_faults: p.hard_fault_count,
+                io_bytes: (p.read_transfer_count.max(0) as u64).saturating_add(p.write_transfer_count.max(0) as u64),
             });
             if p.next_entry_offset == 0 {
                 break;
@@ -367,6 +379,23 @@ impl ProcHandle {
         unsafe { f(self.0 .0, ntdll::PROCESS_IO_PRIORITY, &p as *const _ as *const c_void, 4) >= 0 }
     }
 
+    /// The process's default CPU sets (a soft affinity its threads inherit); empty = none.
+    pub fn default_cpu_sets(&self) -> Option<Vec<u32>> {
+        use windows_sys::Win32::System::Threading::GetProcessDefaultCpuSets;
+        let mut ids = [0u32; 256];
+        let mut n = 0u32;
+        let ok = unsafe { GetProcessDefaultCpuSets(self.0 .0, ids.as_mut_ptr(), ids.len() as u32, &mut n) };
+        (ok != 0).then(|| ids[..(n as usize).min(ids.len())].to_vec())
+    }
+
+    /// Steer the process's threads to these CPU sets. It is a preference the scheduler honours,
+    /// not a hard affinity: an app's own affinity still wins. Empty = back to "anywhere".
+    pub fn set_default_cpu_sets(&self, ids: &[u32]) -> bool {
+        use windows_sys::Win32::System::Threading::SetProcessDefaultCpuSets;
+        let p = if ids.is_empty() { std::ptr::null() } else { ids.as_ptr() };
+        unsafe { SetProcessDefaultCpuSets(self.0 .0, p, ids.len() as u32) != 0 }
+    }
+
     pub fn create_time(&self) -> Option<i64> {
         let mut t: [FILETIME; 4] = unsafe { std::mem::zeroed() };
         let [a, b, c, d] = &mut t;
@@ -391,6 +420,16 @@ pub fn trim_working_set(pid: u32) -> bool {
         match OwnedHandle::new(OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)) {
             Some(h) => K32EmptyWorkingSet(h.0) != 0,
             None => false,
+        }
+    }
+}
+
+/// Wait (up to `ms`) for a process to exit. Returns at once if it's already gone.
+pub fn wait_for_exit(pid: u32, ms: u32) {
+    use windows_sys::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        if let Some(h) = OwnedHandle::new(OpenProcess(PROCESS_SYNCHRONIZE, 0, pid)) {
+            WaitForSingleObject(h.0, ms);
         }
     }
 }

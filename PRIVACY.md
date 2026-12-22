@@ -1,8 +1,8 @@
 # Avix privacy policy
 
 **Short version:** Avix has no telemetry, no accounts and no ads. It never sends anything about you
-or your PC anywhere. It makes exactly two kinds of network requests, both described below, and you
-can turn both off.
+or your PC anywhere. It makes exactly two kinds of network requests on its own, both described below,
+and you can turn both off. A third, the update download, happens only when you click **Update now**.
 
 ## What goes over the network
 
@@ -24,7 +24,15 @@ Avix makes no network requests until you've answered the first-run screen.
    - **Turning it off:** clear the target in Settings → Latency monitor, or set it to a server of
      your choice.
 
-Links you click in the app ("Download", "Privacy policy") open in your browser.
+3. **Update download: only when you click *Update now*.**
+   - **What:** Avix downloads `Avix.exe` and `Avix.exe.sha256` for the new version from this
+     project's GitHub release (`github.com/Avilash2001/avix/releases/download/…`), checks the file
+     against that checksum, replaces the old `Avix.exe` and restarts.
+   - **Contents:** as with the update check, only your IP address and the user agent
+     `Avix/<version>`.
+   - **Turning it off:** don't click it. You can always download releases yourself instead.
+
+Links you click in the app ("What's new", "Privacy policy") open in your browser.
 
 ## What stays on your PC
 
@@ -35,6 +43,15 @@ Avix keeps its files in `%LOCALAPPDATA%\Avix`, and they never leave your PC:
 - **`tweak_backup.json`, `boost-journal.json`, `gpu_prefs.json`:** the original values Avix
   restores when you revert a tweak, end a boost or turn a feature off.
 - **`update.json`:** the result of the last update check.
+- **`sessions.json`:** for your last 40 boosts, the app's name, how long it ran, its frame rate,
+  1 % low and hitch count, and what the hitches coincided with.
+
+## Frame-rate measurement
+
+While a boost runs, Avix reads Windows' own graphics events (Event Tracing for Windows) for the
+boosted app, to show its frame rate and hitches. This happens entirely on your PC: nothing is
+injected into the game, none of its memory is read, no input is recorded, and the numbers go only
+into `sessions.json`. Turn it off in **Settings → Measurement**.
 
 To remove all of it, delete that folder. The README's *Uninstall* section has the full steps.
 

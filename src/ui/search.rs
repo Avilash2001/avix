@@ -40,6 +40,7 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
     ("updates", "Updates", "update version github check download"),
     ("detect", "Auto-detect games", "fullscreen gpu library steam epic gog detect games ignore"),
     ("standby", "Standby memory cleaner", "standby memory ram cleaner islc free"),
+    ("measurement", "Measurement", "frame rate fps frametime hitches stutter 1% low measure evidence session"),
     ("latency", "Latency monitor", "ping latency jitter network target server"),
     ("graphics", "Graphics", "gpu dedicated integrated laptop graphics hybrid"),
     ("safety", "Safety lists", "never touch anti-cheat anticheat hogs safety"),

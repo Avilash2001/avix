@@ -1,7 +1,7 @@
 use super::data::lock;
 use super::theme::*;
 use super::{App, Page, ToastKind};
-use crate::ipc::{EventKind, Mode, Request, Status};
+use crate::ipc::{EventKind, InstallState, Mode, Request, Status};
 use crate::sys::fmt_bytes;
 use eframe::egui::{self, pos2, vec2, Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, Ui};
 
@@ -182,18 +182,37 @@ fn main_top(app: &mut App, ui: &mut Ui, s: &Snap) {
     }
     if let Some(e) = &s.engine {
         if let Some(u) = &e.update.available {
+            let boosting = e.active.is_some();
             card_tinted(ui, Tone::Accent, |ui| {
                 split_row(
                     ui,
                     "update",
-                    130.0,
+                    250.0,
                     |ui| {
                         ui.label(tw(format!("Avix {} is available", u.version), 15.0, W::Semi));
-                        ui.add(egui::Label::new(small(format!("You have {}. Download the new Avix.exe, exit Avix from the tray, then replace the old file — your settings stay.", e.update.current))).wrap());
+                        let line = match &e.update.install {
+                            InstallState::Idle => format!(
+                                "You have {}. Avix downloads the new version from its GitHub release, checks it against the release's checksum, and restarts. Your settings stay.",
+                                e.update.current
+                            ),
+                            InstallState::Downloading => "Downloading and checking the new version…".to_string(),
+                            InstallState::Ready if boosting => "Downloaded and verified. It installs as soon as the current boost ends, never mid-game.".to_string(),
+                            InstallState::Ready => "Downloaded and verified. Restarting Avix…".to_string(),
+                            InstallState::Failed(why) => format!("The update didn't install: {why}. Nothing was changed."),
+                        };
+                        ui.add(egui::Label::new(small(line)).wrap());
                     },
-                    |ui| {
-                        if Btn::new(Kind::Outline, "Download").icon(icon::DOWNLOAD).show(ui).clicked() {
-                            crate::sys::elevation::open_url(&u.url);
+                    |ui| match &e.update.install {
+                        InstallState::Downloading | InstallState::Ready => busy(ui, "Updating"),
+                        state => {
+                            let failed = matches!(state, InstallState::Failed(_));
+                            if Btn::new(Kind::Primary, if failed { "Try again" } else { "Update now" }).icon(icon::DOWNLOAD).show(ui).clicked() {
+                                app.monitor.send(Request::InstallUpdate);
+                            }
+                            let (label, tip) = if failed { ("Download page", "Get Avix.exe from GitHub yourself") } else { ("What's new", "Release notes on GitHub") };
+                            if Btn::new(Kind::Ghost, label).icon(icon::EXTERNAL).show(ui).on_hover_text(tip).clicked() {
+                                crate::sys::elevation::open_url(&u.url);
+                            }
                         }
                     },
                 );
@@ -243,6 +262,7 @@ fn star_card(app: &mut App, ui: &mut Ui) {
 
 fn main_bottom(app: &mut App, ui: &mut Ui, s: &Snap) {
     detected_games(app, ui, s);
+    recent_sessions(ui, s);
     top_processes(app, ui, s);
 }
 
@@ -352,7 +372,7 @@ fn live_card(app: &mut App, ui: &mut Ui, s: &Snap) {
                             .icon(icon::REFRESH)
                             .small()
                             .show(ui)
-                            .on_hover_text("Empties the standby cache (safe; Windows re-reads from disk if needed)")
+                            .on_hover_text("Empties Windows' file cache. Safe, but apps and games re-read what they need from disk, so don't do it mid-match")
                             .clicked()
                         {
                             if s.engine.as_ref().is_some_and(|e| e.elevated) {
@@ -454,7 +474,189 @@ fn top_processes(app: &mut App, ui: &mut Ui, s: &Snap) {
 fn side_column(app: &mut App, ui: &mut Ui, s: &Snap) {
     boost_card(app, ui, s);
     ui.add_space(14.0);
+    if session_card(ui, s) {
+        ui.add_space(14.0);
+    }
     activity(ui, s);
+}
+
+fn stat(ui: &mut Ui, label: &str, value: String, color: Option<egui::Color32>) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.label(label_t(label));
+        ui.label(tw(value, 20.0, W::Semi).color(color.unwrap_or_else(text)));
+    });
+}
+
+fn count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// What the app's frame rate looks like, and what the PC was doing whenever it hitched: for the
+/// boost in progress, or for a game being measured while Avix is paused.
+fn session_card(ui: &mut Ui, s: &Snap) -> bool {
+    let Some(e) = &s.engine else { return false };
+    let (se, paused_target) = match (&e.active, &e.observing) {
+        (Some(a), _) if !a.target.is_empty() => match &a.session {
+            Some(se) => (se, None),
+            None => return false,
+        },
+        (None, Some(o)) => (&o.session, Some(o.target.as_str())),
+        _ => return false,
+    };
+    card(ui, |ui| {
+        section_with(ui, "This session", |ui| {
+            if se.frames_on && se.measured_secs > 0 {
+                ui.label(small(format!("{} measured", fmt_dur(se.measured_secs))));
+            }
+        });
+        if let Some(target) = paused_target {
+            ui.add(egui::Label::new(small(format!("Avix is paused: {target} is only being measured, nothing is changed. It gives your boosted sessions something to compare with."))).wrap());
+        }
+        ui.add_space(6.0);
+        if !se.frames_on {
+            ui.add(egui::Label::new(small(&se.frames_note)).wrap());
+        } else if se.measured_secs == 0 {
+            ui.add(egui::Label::new(small("Frame rate shows up here once the app is in focus and drawing. It's read from Windows' graphics events, never from inside the game.")).wrap());
+        } else {
+            let fps = |v: f32| if v > 0.0 { format!("{v:.0}") } else { "–".to_string() };
+            ui.columns(4, |c| {
+                stat(&mut c[0], "FPS now", fps(se.fps), None);
+                stat(&mut c[1], "Average", fps(se.avg_fps), None);
+                stat(&mut c[2], "1% low", fps(se.low1_fps), None);
+                stat(&mut c[3], "Hitches", se.hitches.to_string(), (se.hitches > 0).then(|| Tone::Warn.fg()));
+            });
+            if !se.causes.is_empty() {
+                ui.add_space(8.0);
+                ui.label(label_t("What the hitches coincided with"));
+                ui.add_space(2.0);
+                for (label, n) in se.causes.iter().take(4) {
+                    ui.horizontal_top(|ui| {
+                        cell_right(ui, 26.0, 18.0, tw(n.to_string(), 13.0, W::Semi));
+                        ui.add(egui::Label::new(tw(label, 13.0, W::Regular)).wrap());
+                    });
+                }
+            } else if se.hitches == 0 && se.measured_secs >= 60 {
+                ui.add_space(6.0);
+                ui.label(small("No hitches so far."));
+            }
+        }
+        ui.add_space(8.0);
+        divider(ui);
+        ui.add_space(6.0);
+        let speed = match se.speed_limit {
+            Some(p) if p < 100 => format!("Limited to {p}%"),
+            Some(_) => "Full".to_string(),
+            None => "n/a".to_string(),
+        };
+        change_row(ui, icon::GAUGE, "CPU speed", &speed).on_hover_text("Below full means Windows or the firmware is slowing the CPU down, usually because of heat.");
+        change_row(ui, icon::CHIP, "Driver time, busiest core", &format!("{:.1}%", se.driver_percent))
+            .on_hover_text("CPU time taken by drivers (DPCs and interrupts). A few percent is normal; a core that stays above 25% causes stutter and input lag.");
+        change_row(ui, icon::TIMER, "Longest wait for the CPU", &format!("{} ms", se.worst_late_ms))
+            .on_hover_text("How long an ordinary app had to wait for CPU time at worst. Above 100 ms, hotkey, voice and peripheral apps start to lag.");
+        change_row(ui, icon::DRIVE, "Game memory read back from disk", &format!("{} pages", count(se.game_faults)))
+            .on_hover_text("Hard page faults in the boosted app. A steady stream means the PC is short of RAM.");
+    });
+    true
+}
+
+/// Boosted against paused sessions of the same game, when there are both: (game, text).
+fn comparisons(history: &[crate::ipc::SessionRecord]) -> Vec<(String, String)> {
+    let mut games: Vec<&str> = history.iter().map(|r| r.game.as_str()).collect();
+    games.sort_unstable();
+    games.dedup();
+    let mut out = Vec::new();
+    for g in games {
+        // time-weighted, so a two-minute session doesn't count like a two-hour one
+        let stats = |boosted: bool| {
+            let rs: Vec<&crate::ipc::SessionRecord> = history.iter().filter(|r| r.game == g && r.boosted == boosted && r.measured_secs >= 300).collect();
+            let secs: f64 = rs.iter().map(|r| r.measured_secs as f64).sum();
+            (secs > 0.0).then(|| {
+                let w = |f: fn(&crate::ipc::SessionRecord) -> f32| rs.iter().map(|r| f(r) as f64 * r.measured_secs as f64).sum::<f64>() / secs;
+                let hitches: f64 = rs.iter().map(|r| f64::from(r.hitches)).sum();
+                (rs.len(), w(|r| r.avg_fps), w(|r| r.low1_fps), hitches / secs * 3600.0)
+            })
+        };
+        if let (Some((nb, ab, lb, hb)), Some((np, ap, lp, hp))) = (stats(true), stats(false)) {
+            let plural = |n: usize| if n == 1 { "" } else { "s" };
+            out.push((
+                g.to_string(),
+                format!(
+                    "Boosted ({nb} session{}): {ab:.0} FPS, 1% low {lb:.0}, {hb:.1} hitches an hour.  Paused ({np} session{}): {ap:.0} FPS, 1% low {lp:.0}, {hp:.1} hitches an hour.",
+                    plural(nb),
+                    plural(np)
+                ),
+            ));
+        }
+    }
+    out
+}
+
+fn recent_sessions(ui: &mut Ui, s: &Snap) {
+    let Some(e) = &s.engine else { return };
+    if e.history.is_empty() {
+        return;
+    }
+    card(ui, |ui| {
+        section(ui, "Recent sessions");
+        ui.add(egui::Label::new(small("Measured from Windows' graphics events while each app was in focus. Games you play while Avix is paused are measured too (nothing is changed), so you can see what the boost is worth on your PC.")).wrap());
+        for (game, line) in comparisons(&e.history) {
+            ui.add_space(6.0);
+            ui.label(strong(format!("{game}: boosted against paused")));
+            ui.add(egui::Label::new(small(line)).wrap());
+            ui.add(egui::Label::new(time_t("Sessions of five minutes or more. Matches differ, so treat a small gap as no difference.")).wrap());
+        }
+        ui.add_space(6.0);
+        for r in e.history.iter().rev().take(5) {
+            divider(ui);
+            ui.add_space(4.0);
+            split_row(
+                ui,
+                ("session", r.when.as_str()),
+                250.0,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        app_avatar(ui, &r.game, 26.0);
+                        ui.add_space(2.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add(egui::Label::new(t(&r.game)).truncate());
+                            // "2026-12-22 21:14:07" -> "2026-12-22 21:14"
+                            let how = if r.boosted { r.profile.as_str() } else { "Avix paused" };
+                            ui.label(time_t(format!("{}  ·  {} min  ·  {how}", r.when.get(..16).unwrap_or(&r.when), r.minutes)));
+                        });
+                    });
+                },
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                            ui.label(tw(format!("{:.0} FPS  ·  1% low {:.0}", r.avg_fps, r.low1_fps), 13.5, W::Medium));
+                            let h = match r.hitches {
+                                0 => "no hitches".to_string(),
+                                1 => "1 hitch".to_string(),
+                                n => format!("{n} hitches"),
+                            };
+                            ui.label(time_t(h));
+                        });
+                    });
+                },
+            );
+            if let Some((label, n)) = r.causes.first() {
+                ui.add(egui::Label::new(small(format!("Most hitches ({n}): {label}"))).wrap());
+            }
+            ui.add_space(4.0);
+        }
+    });
+    ui.add_space(14.0);
 }
 
 fn change_row(ui: &mut Ui, ic: char, label: &str, value: &str) -> egui::Response {
@@ -520,9 +722,24 @@ fn boost_card(app: &mut App, ui: &mut Ui, s: &Snap) {
                     change_row(ui, icon::GAUGE, "Power plan", &v);
                 }
                 if a.throttled > 0 {
-                    change_row(ui, icon::ARROW_DOWN, &format!("Background apps ({})", a.throttled), "Normal → Throttled");
+                    change_row(ui, icon::ARROW_DOWN, &format!("Busy background apps ({})", a.throttled), "Normal → Throttled")
+                        .on_hover_text("Apps using the CPU or disk get lower CPU, memory and disk priority until the boost ends.");
                 } else {
-                    change_row(ui, icon::ARROW_DOWN, "Background apps", "Left alone");
+                    change_row(ui, icon::ARROW_DOWN, "Busy background apps", "None right now");
+                }
+                if a.idle > 0 {
+                    change_row(ui, icon::CIRCLE_CHECK, &format!("Idle apps ({})", a.idle), "Not throttled")
+                        .on_hover_text("Idle apps gain nothing from throttling, and some of them answer your hotkeys and peripherals. They're throttled the moment they get busy.");
+                }
+                if a.steered > 0 {
+                    if let Some(cores) = a.session.as_ref().map(|s| s.background_cores.as_str()).filter(|c| !c.is_empty()) {
+                        change_row(ui, icon::CHIP, &format!("Background apps ({})", a.steered), &format!("Kept on {cores} cores"))
+                            .on_hover_text("Background apps prefer a few cores so the others stay clear for the game. Nothing is blocked from running.");
+                    }
+                }
+                if a.plan_relaxed {
+                    change_row(ui, icon::ALERT, "Heat guard", "Idle cores may slow down")
+                        .on_hover_text("The CPU was being speed-limited (usually heat), so Avix stopped holding idle cores at full speed.");
                 }
                 if a.raised > 0 {
                     change_row(ui, icon::ARROW_UP, "Raised priority", &n(a.raised, "app", "apps"));

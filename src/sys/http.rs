@@ -1,5 +1,5 @@
 //! Minimal HTTPS GET over WinHTTP (built into Windows: no TLS library, no extra crates).
-//! Used only for the once-a-day update check.
+//! Used for the once-a-day update check and, when the user clicks Update, the download.
 
 use super::wide;
 use std::ffi::c_void;
@@ -30,8 +30,14 @@ fn ok(h: *mut c_void, what: &str) -> Result<H, String> {
     }
 }
 
-/// GET https://{host}{path}; returns the body of a 200 response (capped at `max` bytes).
+/// GET https://{host}{path}; returns the body of a 200 response as text (capped at `max` bytes).
 pub fn get(host: &str, path: &str, headers: &str, max: usize) -> Result<String, String> {
+    String::from_utf8(get_bytes(host, path, headers, max)?).map_err(|_| "response wasn't text".to_string())
+}
+
+/// GET https://{host}{path}; returns the body of a 200 response (capped at `max` bytes).
+/// Redirects are followed, HTTPS only.
+pub fn get_bytes(host: &str, path: &str, headers: &str, max: usize) -> Result<Vec<u8>, String> {
     let agent = wide(&format!("Avix/{}", crate::VERSION));
     let host_w = wide(host);
     let verb = wide("GET");
@@ -42,7 +48,11 @@ pub fn get(host: &str, path: &str, headers: &str, max: usize) -> Result<String, 
             WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0),
             "WinHttpOpen",
         )?;
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 15_000);
+        // The connect time-out covers every address a host name resolves to, tried in turn. A
+        // host with one unreachable address (it happens: GitHub's download host has four) only
+        // fails over to the next once TCP has given up on the dead one, about 21 seconds. With
+        // a shorter budget the whole request fails although the next address would have worked.
+        WinHttpSetTimeouts(session.0, 15_000, 60_000, 30_000, 60_000);
         let conn = ok(WinHttpConnect(session.0, host_w.as_ptr(), 443, 0), "connect")?;
         let req = ok(
             WinHttpOpenRequest(
@@ -93,6 +103,6 @@ pub fn get(host: &str, path: &str, headers: &str, max: usize) -> Result<String, 
                 return Err("response too large".into());
             }
         }
-        String::from_utf8(body).map_err(|_| "response wasn't text".to_string())
+        Ok(body)
     }
 }

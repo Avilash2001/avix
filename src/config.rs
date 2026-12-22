@@ -26,17 +26,17 @@ impl PowerPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TargetPriority {
     Keep,
-    AboveNormal,
     #[default]
+    AboveNormal,
     High,
 }
 
 impl TargetPriority {
-    pub const ALL: [TargetPriority; 3] = [TargetPriority::High, TargetPriority::AboveNormal, TargetPriority::Keep];
+    pub const ALL: [TargetPriority; 3] = [TargetPriority::AboveNormal, TargetPriority::High, TargetPriority::Keep];
     pub fn label(self) -> &'static str {
         match self {
             TargetPriority::Keep => "Don't change",
-            TargetPriority::AboveNormal => "Above normal",
+            TargetPriority::AboveNormal => "Above normal (recommended)",
             TargetPriority::High => "High",
         }
     }
@@ -53,8 +53,14 @@ pub struct Profile {
     pub min_cpu_core_percent: f32,
     pub power_plan: PowerPlan,
     pub priority: TargetPriority,
-    /// Lower priority of everything else in your session while boosting.
+    /// Hold back background apps that compete with the app being boosted.
     pub throttle_background: bool,
+    /// Also hold back background apps that are idle. Off (the default) = only the ones that are
+    /// actually using the CPU or disk; idle apps gain nothing from it and some of them sit in
+    /// the keyboard's path (hotkey tools, overlays, peripheral software).
+    pub throttle_idle: bool,
+    /// Keep background apps on a few "background cores", so the rest stay clear for the game.
+    pub steer_background: bool,
     /// Put throttled apps in EcoQoS ("Efficiency mode").
     pub efficiency_mode: bool,
     /// Give throttled apps low disk I/O priority.
@@ -82,8 +88,10 @@ impl Default for Profile {
             triggers: Vec::new(),
             min_cpu_core_percent: 0.0,
             power_plan: PowerPlan::AvixUltimate,
-            priority: TargetPriority::High,
+            priority: TargetPriority::AboveNormal,
             throttle_background: true,
+            throttle_idle: false,
+            steer_background: true,
             efficiency_mode: true,
             lower_io_priority: true,
             companions: Vec::new(),
@@ -160,7 +168,20 @@ pub struct Config {
     pub last_open_day: u64,
     /// Dashboard only: that card was answered (starred or dismissed), so it never shows again.
     pub star_card_done: bool,
+    /// While boosting, measure the game's frame times (from Windows' own graphics events, never
+    /// from inside the game) and work out what each stutter coincided with.
+    pub frame_stats: bool,
+    /// Which defaults this file was last upgraded to (see `Config::migrate`). Files written
+    /// before versions existed count as 0.
+    #[serde(default)]
+    pub config_version: u32,
+    /// What `migrate` changed on this load, for the engine's activity log. Never saved.
+    #[serde(skip)]
+    pub migration_notes: Vec<String>,
 }
+
+/// Bumped when shipped defaults change in a way existing config files should follow.
+pub const CONFIG_VERSION: u32 = 1;
 
 /// The dashboard asks for a GitHub star once, after it was opened on this many different days.
 pub const STAR_CARD_AFTER_DAYS: u32 = 3;
@@ -252,13 +273,16 @@ impl Default for Config {
             prefer_dgpu: true,
             poll_interval_ms: 2000,
             standby_min_mb: 1024,
-            free_memory_below_mb: 2048,
+            free_memory_below_mb: 1024,
             ping_host: "1.1.1.1".into(),
             theme: UiTheme::System,
             animations: true,
             open_days: 0,
             last_open_day: 0,
             star_card_done: false,
+            frame_stats: true,
+            config_version: CONFIG_VERSION,
+            migration_notes: Vec::new(),
             profiles: vec![
                 Profile {
                     name: "Gaming".into(),
@@ -273,15 +297,17 @@ impl Default for Config {
                     ]),
                     min_cpu_core_percent: 0.0,
                     power_plan: PowerPlan::AvixUltimate,
-                    priority: TargetPriority::High,
+                    priority: TargetPriority::AboveNormal,
                     throttle_background: true,
+                    throttle_idle: false,
+                    steer_background: true,
                     efficiency_mode: true,
                     lower_io_priority: true,
                     companions: s(&["obs64.exe", "obs32.exe", "streamlabs obs.exe", "streamlabs desktop.exe"]),
                     pause_services: vec!["wuauserv".into(), "UsoSvc".into(), "DoSvc".into(), "BITS".into()],
                     close_apps: Vec::new(),
                     timer_resolution: false,
-                    standby_cleaner: true,
+                    standby_cleaner: false,
                     trim_memory: true,
                     enabled: true,
                 },
@@ -292,6 +318,8 @@ impl Default for Config {
                     power_plan: PowerPlan::AvixUltimate,
                     priority: TargetPriority::AboveNormal,
                     throttle_background: true,
+                    throttle_idle: false,
+                    steer_background: true,
                     efficiency_mode: true,
                     lower_io_priority: true,
                     companions: Vec::new(),
@@ -313,6 +341,9 @@ impl Default for Config {
                     power_plan: PowerPlan::AvixUltimate,
                     priority: TargetPriority::AboveNormal,
                     throttle_background: true,
+                    throttle_idle: false,
+                    // a model run wants every core
+                    steer_background: false,
                     efficiency_mode: true,
                     lower_io_priority: false,
                     companions: Vec::new(),
@@ -323,8 +354,41 @@ impl Default for Config {
                     trim_memory: true,
                     enabled: true,
                 },
+                create_profile(),
             ],
         }
+    }
+}
+
+pub const CREATE_PROFILE_NAME: &str = "Create & build";
+
+/// Rendering, video export, 3D and big compiles: boosted only while they're actually working.
+fn create_profile() -> Profile {
+    Profile {
+        name: CREATE_PROFILE_NAME.into(),
+        triggers: s(&[
+            "resolve.exe", "adobe premiere pro.exe", "afterfx.exe", "adobe media encoder.exe", "aerender.exe",
+            "houdini.exe", "houdinifx.exe", "maya.exe", "3dsmax.exe", "cinema 4d.exe", "unrealeditor.exe",
+            "ue4editor.exe", "shadercompileworker.exe", "unity.exe", "handbrake.exe", "ffmpeg.exe", "cl.exe",
+            "clang.exe", "clang-cl.exe", "rustc.exe", "msbuild.exe", "cc1plus.exe",
+        ]),
+        min_cpu_core_percent: 50.0,
+        power_plan: PowerPlan::AvixUltimate,
+        // builds and renders are many processes: raising one of them changes nothing
+        priority: TargetPriority::Keep,
+        throttle_background: true,
+        throttle_idle: false,
+        // a render or a build wants every core
+        steer_background: false,
+        efficiency_mode: true,
+        lower_io_priority: false,
+        companions: Vec::new(),
+        pause_services: vec!["wuauserv".into(), "DoSvc".into()],
+        close_apps: Vec::new(),
+        timer_resolution: false,
+        standby_cleaner: false,
+        trim_memory: true,
+        enabled: true,
     }
 }
 
@@ -349,10 +413,59 @@ impl Config {
             Err(_) => Config::default(),
         };
         c.normalize();
-        if !Self::path().exists() {
+        if c.migrate() || !Self::path().exists() {
             let _ = c.save();
         }
         c
+    }
+
+    /// Bring a config written by an older Avix up to today's defaults where the old default
+    /// turned out to do more harm than good. Each step runs once; anything changed back
+    /// afterwards stays changed. Returns true when the file needs saving.
+    pub fn migrate(&mut self) -> bool {
+        if self.config_version >= CONFIG_VERSION {
+            return false;
+        }
+        if self.config_version < 1 {
+            // v0.1.9. High priority: Windows' own docs warn it starves other apps, the ones
+            // that handle hotkeys, voice and peripherals included. The standby cleaner: with the
+            // old 2 GB threshold it emptied the file cache about once a minute on most PCs,
+            // which makes games re-read their files from disk.
+            let (mut prio, mut standby) = (false, false);
+            for p in &mut self.profiles {
+                if p.priority == TargetPriority::High {
+                    p.priority = TargetPriority::AboveNormal;
+                    prio = true;
+                }
+                if std::mem::take(&mut p.standby_cleaner) {
+                    standby = true;
+                }
+            }
+            if self.free_memory_below_mb == 2048 {
+                self.free_memory_below_mb = 1024;
+            }
+            // the new profile for creative and build work, minus apps already in another profile
+            if !self.profiles.is_empty() && self.profile(CREATE_PROFILE_NAME).is_none() {
+                let mut p = create_profile();
+                p.triggers.retain(|t| !self.profiles.iter().any(|x| x.triggers.contains(t)));
+                self.profiles.push(p);
+                self.migration_notes.push(format!(
+                    "Added a '{CREATE_PROFILE_NAME}' profile: video export, 3D rendering and big compiles are boosted while they're working (edit or switch it off in Profiles)"
+                ));
+            }
+            if prio {
+                self.migration_notes.push(
+                    "Updated your profiles: boosted apps now run at Above normal priority instead of High, which could starve hotkey, voice and peripheral apps (change it back in Profiles if you prefer)".into(),
+                );
+            }
+            if standby {
+                self.migration_notes.push(
+                    "Updated your profiles: the standby memory cleaner is now off. It emptied the file cache far too often, which makes games re-read files from disk (turn it back on in Profiles if your PC needs it)".into(),
+                );
+            }
+        }
+        self.config_version = CONFIG_VERSION;
+        true
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -392,4 +505,78 @@ impl Config {
 
 pub fn contains(list: &[String], name_lc: &str) -> bool {
     list.iter().any(|x| x == name_lc)
+}
+
+/// Apps that sit in the keyboard and mouse path: hotkey and remapping tools, overlays that
+/// listen for a key, controller mappers, and the peripheral makers' own software. Windows asks
+/// every one of them about every key press and waits for the answer, so slowing one down delays
+/// your keyboard for the whole PC. Avix never changes these, whatever the lists in Settings say.
+const INPUT_PATH_PREFIXES: &[&str] = &[
+    // hotkeys, remapping, macros
+    "autohotkey", "powertoys", "sharpkeys", "keytweak", "xmousebuttoncontrol", "rewasd", "joytokey", "antimicro",
+    "ds4windows", "dsx", "x360ce", "inputmapper", "betterjoy", "displayfusion", "espanso", "kanata", "komorebi",
+    // peripheral makers
+    "lghub", "logi", "lcore", "razer", "rzsdk", "steelseries", "icue", "corsair", "wooting", "hyperx", "ngenuity",
+    "armoury", "armourycrate", "asus_framework", "rogliveservice", "roccat", "swarm", "glorious", "keychron", "ducky",
+    "zowie", "pulsar", "finalmouse", "endgame", "xpanel", "msi.centralserver", "msi_led", "dragoncenter", "omen",
+    "alienware", "awcc", "nahimic", "sonar", "elgato", "streamdeck", "wacom", "tobii", "3dxware", "cooler master",
+    "masterplus", "thermaltake", "nzxt cam", "signalrgb", "openrgb", "aura", "lightingservice", "bloody", "redragon",
+    "aula", "akko", "epomaker", "vgn", "attack shark", "lamzu", "ninjutso", "vaxee", "gwolves", "fantech",
+    // voice (push-to-talk) and overlays that wait for a key
+    "voicemod", "krisp", "mumble", "ventrilo", "overwolf", "medal", "outplayed", "playstv", "gamebar", "xboxgamebar",
+    "gameoverlayui", "rtss", "msiafterburner", "fraps", "capframex", "presentmon",
+];
+
+const INPUT_PATH_NAMES: &[&str] = &[
+    "ctfmon.exe", "textinputhost.exe", "tabtip.exe", "osk.exe", "wudfhost.exe", "csrss.exe", "dwm.exe", "audiodg.exe",
+    "steam.exe", "magnify.exe", "narrator.exe", "inputpersonalization.exe", "shellhost.exe", "taskhostw.exe",
+];
+
+pub fn is_input_path(name_lc: &str) -> bool {
+    INPUT_PATH_NAMES.contains(&name_lc) || INPUT_PATH_PREFIXES.iter().any(|p| name_lc.starts_with(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_configs_follow_the_new_defaults_once() {
+        // a v0.1.8 file: no config_version, High priority, standby cleaner on
+        let old = r#"{"free_memory_below_mb":2048,"profiles":[{"name":"Gaming","priority":"High","standby_cleaner":true}]}"#;
+        let mut c: Config = serde_json::from_str(old).unwrap();
+        assert_eq!(c.config_version, 0);
+        assert!(c.migrate());
+        assert_eq!(c.profiles[0].priority, TargetPriority::AboveNormal);
+        assert!(!c.profiles[0].standby_cleaner);
+        assert!(!c.profiles[0].throttle_idle && c.profiles[0].steer_background, "new options take their defaults");
+        assert_eq!((c.free_memory_below_mb, c.config_version, c.migration_notes.len()), (1024, CONFIG_VERSION, 3));
+        assert_eq!(c.profiles.len(), 2, "the Create & build profile was added");
+        assert_eq!(c.profiles[1].name, CREATE_PROFILE_NAME);
+
+        // the user turns High back on: it stays
+        c.profiles[0].priority = TargetPriority::High;
+        let saved = serde_json::to_string(&c).unwrap();
+        let mut again: Config = serde_json::from_str(&saved).unwrap();
+        assert!(!again.migrate());
+        assert_eq!(again.profiles[0].priority, TargetPriority::High);
+        assert!(again.migration_notes.is_empty());
+    }
+
+    #[test]
+    fn fresh_configs_need_no_migration() {
+        let mut c = Config::default();
+        assert!(!c.migrate());
+        assert!(c.profiles.iter().all(|p| p.priority != TargetPriority::High && !p.standby_cleaner));
+    }
+
+    #[test]
+    fn input_software_is_recognised() {
+        for n in ["autohotkey64.exe", "powertoys.keyboardmanagerengine.exe", "lghub_agent.exe", "razerappengine.exe", "ctfmon.exe", "steam.exe", "rtss.exe"] {
+            assert!(is_input_path(n), "{n}");
+        }
+        for n in ["chrome.exe", "steamwebhelper.exe", "spotify.exe", "code.exe", "onedrive.exe"] {
+            assert!(!is_input_path(n), "{n}");
+        }
+    }
 }

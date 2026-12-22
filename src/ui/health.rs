@@ -172,7 +172,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             let (tone, ic) = sev(f.severity);
             let label = match &f.fix {
                 Fix::None => None,
-                Fix::Tweak(_) | Fix::RefreshRate { .. } => Some("Fix it"),
+                Fix::Tweak(_) | Fix::RefreshRate { .. } | Fix::LaunchPriority(_) => Some("Fix it"),
                 Fix::OpenStartup => Some("Review"),
                 Fix::OpenSettings => Some("Open settings"),
             };
@@ -233,6 +233,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }));
                 },
             );
+        }
+        Some(Fix::LaunchPriority(exe)) => {
+            if !app.elevated {
+                app.toast(ToastKind::Err, "Needs admin rights");
+                return;
+            }
+            let ctx = app.monitor_ctx();
+            app.health.fix_job = Some(Job::spawn(&ctx, move || {
+                tweaks::set_launch_priority(&exe, Some(6)).map(|_| format!("{exe} will start at Above normal priority from its next launch"))
+            }));
         }
         Some(Fix::OpenStartup) => {
             app.go(Page::Debloat);

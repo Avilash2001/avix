@@ -134,8 +134,26 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     (_, true, _) => busy(ui, "Checking…"),
                     (Some(a), _, _) => {
                         chip_icon(ui, Some(icon::DOWNLOAD), format!("Avix {} is available (you have {})", a.version, u.current), Tone::Accent);
-                        if Btn::new(Kind::Primary, "Download").small().show(ui).clicked() {
-                            sys::elevation::open_url(&a.url);
+                        use crate::ipc::InstallState;
+                        match &u.install {
+                            InstallState::Downloading => busy(ui, "Downloading…"),
+                            InstallState::Ready => busy(ui, "Installs when the boost ends"),
+                            state => {
+                                if let InstallState::Failed(why) = state {
+                                    ui.label(t(format!("Didn't install: {why}")).color(Tone::Warn.fg()));
+                                }
+                                if Btn::new(Kind::Primary, "Update now")
+                                    .small()
+                                    .show(ui)
+                                    .on_hover_text("Downloads the new Avix.exe from its GitHub release, checks it against the release's checksum, replaces the old file and restarts. Never in the middle of a boost.")
+                                    .clicked()
+                                {
+                                    app.monitor.send(Request::InstallUpdate);
+                                }
+                                if Btn::new(Kind::Ghost, "What's new").icon(icon::EXTERNAL).small().show(ui).clicked() {
+                                    sys::elevation::open_url(&a.url);
+                                }
+                            }
                         }
                     }
                     (None, _, Some(e)) => {
@@ -209,7 +227,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     });
 
     section_card(app, ui, "standby", "Standby memory cleaner", |app, ui| {
-        ui.add(egui::Label::new(small("When a profile has the cleaner on, Avix empties the standby list if BOTH conditions are true (at most once a minute).")).wrap());
+        ui.add(egui::Label::new(small("Off in every profile by default. When a profile has the cleaner on, Avix empties the standby list if BOTH conditions are true, at most once every 5 minutes.")).wrap());
         ui.add_space(10.0);
         split_row(ui, "standby-min", 280.0, |ui| row_label(ui, "Standby list is at least", ""), |ui| {
             let mut v = app.cfg.standby_min_mb as f64;
@@ -224,6 +242,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 app.cfg.free_memory_below_mb = v as u64;
             }
         });
+    });
+
+    section_card(app, ui, "measurement", "Measurement", |app, ui| {
+        toggle_row(
+            ui,
+            &mut app.cfg.frame_stats,
+            "Measure frame rate and hitches while boosting",
+            "Avix reads Windows' own graphics events for the boosted app (the same ones the Xbox Game Bar FPS counter uses) and notes what the PC was doing whenever a frame took too long. Nothing is injected into the game and none of its memory is read. Results stay on this PC.",
+        );
     });
 
     section_card(app, ui, "latency", "Latency monitor", |app, ui| {
@@ -272,7 +299,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             icon_label(ui, icon::LOCK, 15.0, muted());
             ui.label(strong("Never touch"));
         });
-        ui.add(egui::Label::new(small("Avix never changes these processes: Windows core, audio, anti-cheat services, voice chat and peripheral software (so your mouse/headset never lag).")).wrap());
+        ui.add(egui::Label::new(small("Avix never changes these processes: Windows core, audio, anti-cheat services, voice chat and peripheral software (so your mouse/headset never lag). On top of this list, hotkey and remapping tools, overlays and the keyboard / mouse makers' own software are always left alone.")).wrap());
         ui.add_space(6.0);
         list_editor(ui, "never", &mut app.cfg.never_touch, &mut app.settings.new_never, "app.exe", &[], true);
         ui.add_space(14.0);

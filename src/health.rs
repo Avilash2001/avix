@@ -17,6 +17,8 @@ pub enum Fix {
     None,
     Tweak(&'static str),
     RefreshRate { device: String, hz: u32 },
+    /// Set this exe's launch priority (Image File Execution Options) to Above normal.
+    LaunchPriority(String),
     OpenStartup,
     OpenSettings,
 }
@@ -168,8 +170,109 @@ fn hardware_findings(out: &mut Vec<Finding>) {
     }
 }
 
+/// Other tools that change the same things Avix does. Two of them undo each other's work.
+const OTHER_OPTIMIZERS: &[(&str, &str)] = &[
+    ("processlasso.exe", "Process Lasso"),
+    ("processgovernor.exe", "Process Lasso"),
+    ("razercortex.exe", "Razer Cortex"),
+    ("cortexlauncherservice.exe", "Razer Cortex"),
+    ("gamebooster.exe", "Razer Cortex"),
+    ("hone.exe", "Hone"),
+    ("intelligent standby list cleaner islc.exe", "ISLC (standby list cleaner)"),
+    ("timerresolution.exe", "TimerResolution"),
+    ("wisegamebooster.exe", "Wise Game Booster"),
+    ("smartgamebooster.exe", "Smart Game Booster"),
+    ("gamefire.exe", "Game Fire"),
+    ("quickcpu.exe", "Quick CPU"),
+    ("parkcontrol.exe", "ParkControl"),
+    ("exitlag.exe", "ExitLag"),
+];
+
+/// Things in the keyboard and mouse path: wireless receivers, the apps Windows consults on every
+/// key press, launch priorities that starve them, and other optimizers.
+fn input_findings(out: &mut Vec<Finding>, cfg: &crate::config::Config) {
+    use crate::sys::devices;
+
+    let w = devices::wireless();
+    let input: Vec<&devices::Receiver> = w.receivers.iter().filter(|r| r.keyboard || r.mouse).collect();
+    if !input.is_empty() {
+        let others = w.receivers.len() - 1 + usize::from(w.bluetooth);
+        let names: Vec<String> = w.receivers.iter().map(|r| r.name.clone()).chain(w.bluetooth.then(|| "Bluetooth".to_string())).collect();
+        let has_keyboard = input.iter().any(|r| r.keyboard);
+        let what = if has_keyboard { "keyboard" } else { "mouse" };
+        let advice = format!(
+            "2.4 GHz receivers lose input when another transmitter sits close by: a second dongle, a wireless headset, Bluetooth, 2.4 GHz Wi-Fi, or a USB 3 port, drive or cable (USB 3 leaks noise into the same band). Keyboards are hit first, because they transmit rarely and at low power, so keys go missing while the mouse still works. Put the {what}'s receiver on a short USB 2.0 extension cable, in a front port, within about 30 cm of the {what} and away from the other dongles and any USB 3 device. Avix can't fix a radio problem, but this usually does."
+        );
+        if others >= 2 {
+            out.push(f(
+                Severity::Warn,
+                format!("{} wireless transmitters share the 2.4 GHz band with your {what}", others + 1),
+                format!("On this PC: {}. {advice}", names.join(", ")),
+                Fix::None,
+            ));
+        } else {
+            out.push(f(
+                Severity::Info,
+                format!("Wireless {what}: where the receiver is plugged in matters"),
+                format!("Receiver: {}. {advice}", input.iter().map(|r| r.name.clone()).collect::<Vec<_>>().join(", ")),
+                Fix::None,
+            ));
+        }
+    }
+
+    let mut snap = crate::sys::process::Snapshotter::new();
+    let procs = snap.take();
+    let mut others: Vec<&str> = OTHER_OPTIMIZERS.iter().filter(|(exe, _)| procs.iter().any(|p| p.name_lc == *exe)).map(|(_, n)| *n).collect();
+    others.dedup();
+    if !others.is_empty() {
+        out.push(f(
+            Severity::Warn,
+            format!("Another optimizer is running: {}", others.join(", ")),
+            "Two tools that each set priorities, power plans or timers keep undoing each other, and the result is less stable than either alone. Use one at a time: pause Avix's auto-boost, or close the other tool while you play.",
+            Fix::None,
+        ));
+    }
+
+    // apps Windows asks about every key press
+    let mut listeners: Vec<String> = procs
+        .iter()
+        .filter(|p| crate::config::is_input_path(&p.name_lc) && !matches!(p.name_lc.as_str(), "ctfmon.exe" | "textinputhost.exe" | "csrss.exe" | "dwm.exe" | "audiodg.exe" | "wudfhost.exe" | "taskhostw.exe" | "shellhost.exe"))
+        .map(|p| p.name.clone())
+        .collect();
+    listeners.sort_by_key(|n| n.to_lowercase());
+    listeners.dedup_by_key(|n| n.to_lowercase());
+    if !listeners.is_empty() {
+        out.push(f(
+            Severity::Info,
+            format!("{} running app{} can sit in your keyboard's path", listeners.len(), if listeners.len() == 1 { "" } else { "s" }),
+            format!(
+                "{}. Hotkey tools, overlays and peripheral software get asked about every key press, and Windows waits for each answer. Avix never slows these down. If keys still arrive late or go missing in games, quit them one at a time to find the slow one.",
+                listeners.join(", ")
+            ),
+            Fix::None,
+        ));
+    }
+
+    // games set to start at High priority (by an older Avix, a guide or another tool)
+    let mut exes: Vec<&String> = cfg.profiles.iter().flat_map(|p| p.triggers.iter()).chain(cfg.anticheat_protected.iter()).collect();
+    exes.sort();
+    exes.dedup();
+    for exe in exes {
+        if tweaks::launch_priority(exe) == Some(3) {
+            out.push(f(
+                Severity::Warn,
+                format!("{exe} starts at High priority"),
+                "High priority lets a game take CPU time from everything else, including the apps that handle hotkeys, voice chat and peripherals: keys and voice can lag when the CPU is busy. Above normal gives the game the same head start without starving them.",
+                Fix::LaunchPriority(exe.clone()),
+            ));
+        }
+    }
+}
+
 pub fn scan() -> Vec<Finding> {
     let mut out = Vec::new();
+    // read-only: don't create config.json just to scan
+    let cfg = if crate::config::Config::path().exists() { crate::config::Config::load() } else { crate::config::Config::default() };
 
     if !sys::elevation::is_elevated() {
         out.push(f(
@@ -242,6 +345,7 @@ pub fn scan() -> Vec<Finding> {
     }
 
     hardware_findings(&mut out);
+    input_findings(&mut out, &cfg);
 
     // Power
     if let Some(g) = power::active() {
@@ -273,7 +377,7 @@ pub fn scan() -> Vec<Finding> {
         out.push(f(
             Severity::Warn,
             format!("Memory is {}% used right now", m.load),
-            format!("{:.1} of {:.1} GB in use. Close heavy apps or let Avix throttle them while gaming.", gb(m.total - m.avail), gb(m.total)),
+            format!("{:.1} of {:.1} GB in use. Close heavy apps (browsers first) before playing; while boosting, Avix frees memory from idle background apps when it runs short.", gb(m.total - m.avail), gb(m.total)),
             Fix::None,
         ));
     }
